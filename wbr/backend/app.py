@@ -110,7 +110,7 @@ def read_json(name, default):
             count = root.get("chunk_count", root.get("chunks", root.get("total_chunks")))
             chunk_query = urlencode({
                 "select": "id,payload",
-                "id": "like." + name + "::chunk::*",
+                "id": "like." + name + "::chunk::%",
                 "order": "id.asc",
             })
             chunk_rows = supabase_request("GET", query=chunk_query) or []

@@ -106,8 +106,14 @@ def read_json(name, default):
         if not rows:
             return default
         root = rows[0].get("payload")
-        if isinstance(root, dict) and root.get("kind") == "list":
-            count = root.get("chunk_count", root.get("chunks", root.get("total_chunks")))
+        # Accept both the legacy Frankfurt manifest (__wbr_chunked__/chunks)
+        # and the newer kind=list manifest. Existing rows are never rewritten
+        # merely by reading them.
+        is_chunked = isinstance(root, dict) and (
+            root.get("__wbr_chunked__") is True or root.get("kind") == "list"
+        )
+        if is_chunked:
+            count = root.get("chunks", root.get("chunk_count", root.get("total_chunks")))
             chunk_query = urlencode({
                 "select": "id,payload",
                 "id": "like." + name + "::chunk::%",
@@ -121,6 +127,8 @@ def read_json(name, default):
                 part = row.get("payload")
                 if isinstance(part, list):
                     result.extend(part)
+                else:
+                    raise RuntimeError("Invalid Supabase chunk payload for " + name)
             return result
         return root if root is not None else default
     try:
@@ -131,13 +139,14 @@ def read_json(name, default):
 def write_json(name, value):
     if supabase_enabled():
         if isinstance(value, list):
-            chunks = [value[i:i + SUPABASE_CHUNK_ITEMS] for i in range(0, len(value), SUPABASE_CHUNK_ITEMS)]
+            # Keep the existing Frankfurt chunk size and legacy manifest keys
+            # so the app's current SQL diagnostics and stored datasets stay compatible.
+            chunk_size = 100
+            chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
             root = {
-                "kind": "list",
-                "storage_version": 1,
-                "chunk_size": SUPABASE_CHUNK_ITEMS,
-                "chunk_count": len(chunks),
-                "total_items": len(value),
+                "__wbr_chunked__": True,
+                "chunks": len(chunks),
+                "kind": "array",
             }
             records = [{"id": name, "payload": root}]
             records.extend({
@@ -147,7 +156,7 @@ def write_json(name, value):
         else:
             records = [{"id": name, "payload": value}]
         # Upsert root and chunks together. Old surplus chunks are intentionally
-        # left untouched; chunk_count makes them unreachable without destructive deletes.
+        # left untouched; no existing rows are deleted.
         supabase_request(
             "POST",
             payload=records,
@@ -158,12 +167,6 @@ def write_json(name, value):
     tmp = DATA / (name + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     tmp.replace(DATA / name)
-
-def fetch_json(url, headers):
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=25) as response:
-        body = response.read()
-        return json.loads(body.decode("utf-8")), dict(response.headers)
 
 def provider_status():
     # Use the registry shipped with this backend. Older builds referenced a

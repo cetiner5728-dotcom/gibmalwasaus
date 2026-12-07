@@ -4,7 +4,7 @@ import json, os, csv, io, urllib.request, urllib.error
 from datetime import datetime, timezone, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 import zipfile
 
 # Load the small runtime bundle uploaded beside app.py. Only known backend
@@ -66,16 +66,120 @@ def fetch_espn_day(target_date):
             reports.append({"provider":f"ESPN:{league}","status":"ERROR","message":str(e)[:250]})
     return batches,reports
 
+# Supabase is the durable store for the Frankfurt deployment. Local files remain
+# a development fallback only; when Supabase is configured, failures are raised
+# rather than silently falling back to an empty ephemeral filesystem.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+SUPABASE_TABLE = os.environ.get("WBR_SUPABASE_TABLE", "wbr_state").strip()
+
+def supabase_enabled():
+    if bool(SUPABASE_URL) != bool(SUPABASE_SERVICE_ROLE_KEY):
+        raise RuntimeError("Both SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.")
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+def supabase_request(method, query="", payload=None, prefer=None):
+    endpoint = SUPABASE_URL + "/rest/v1/" + SUPABASE_TABLE
+    if query:
+        endpoint += "?" + query
+    headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": "Bearer " + SUPABASE_SERVICE_ROLE_KEY,
+        "Accept": "application/json",
+    }
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if prefer:
+        headers["Prefer"] = prefer
+    request = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        raw = response.read()
+        return json.loads(raw.decode("utf-8")) if raw else None
+
 def read_json(name, default):
+    if supabase_enabled():
+        query = urlencode({"select": "id,payload", "id": "eq." + name})
+        rows = supabase_request("GET", query=query) or []
+        if not rows:
+            return default
+        root = rows[0].get("payload")
+        # Accept both the legacy Frankfurt manifest (__wbr_chunked__/chunks)
+        # and the newer kind=list manifest. Existing rows are never rewritten
+        # merely by reading them.
+        is_chunked = isinstance(root, dict) and (
+            root.get("__wbr_chunked__") is True or root.get("kind") == "list"
+        )
+        if is_chunked:
+            count = root.get("chunks", root.get("chunk_count", root.get("total_chunks")))
+            chunk_query = urlencode({
+                "select": "id,payload",
+                "id": "like." + name + "::chunk::%",
+                "order": "id.asc",
+            })
+            chunk_rows = supabase_request("GET", query=chunk_query) or []
+            if not isinstance(count, int) or count < 0:
+                raise RuntimeError("Invalid Supabase chunk count for " + name)
+            chunk_rows = chunk_rows[:count]
+            if len(chunk_rows) != count:
+                raise RuntimeError(
+                    "Incomplete Supabase chunks for " + name +
+                    ": expected " + str(count) + ", found " + str(len(chunk_rows))
+                )
+            expected_ids = [
+                name + "::chunk::" + str(index).zfill(5)
+                for index in range(count)
+            ]
+            actual_ids = [row.get("id") for row in chunk_rows]
+            if actual_ids != expected_ids:
+                raise RuntimeError("Supabase chunk sequence mismatch for " + name)
+            result = []
+            for row in chunk_rows:
+                part = row.get("payload")
+                if isinstance(part, list):
+                    result.extend(part)
+                else:
+                    raise RuntimeError("Invalid Supabase chunk payload for " + name)
+            return result
+        return root if root is not None else default
     try:
         with (DATA / name).open("r", encoding="utf-8") as f: return json.load(f)
-    except (OSError, ValueError): return default
+    except (OSError, ValueError):
+        return default
 
 def write_json(name, value):
+    if supabase_enabled():
+        if isinstance(value, list):
+            # Keep the existing Frankfurt chunk size and legacy manifest keys
+            # so the app's current SQL diagnostics and stored datasets stay compatible.
+            chunk_size = 100
+            chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
+            root = {
+                "__wbr_chunked__": True,
+                "chunks": len(chunks),
+                "kind": "array",
+            }
+            records = [{"id": name, "payload": root}]
+            records.extend({
+                "id": name + "::chunk::" + str(index).zfill(5),
+                "payload": chunk,
+            } for index, chunk in enumerate(chunks))
+        else:
+            records = [{"id": name, "payload": value}]
+        # Upsert root and chunks together. Old surplus chunks are intentionally
+        # left untouched; no existing rows are deleted.
+        supabase_request(
+            "POST",
+            payload=records,
+            prefer="resolution=merge-duplicates,return=minimal",
+        )
+        return
     DATA.mkdir(parents=True, exist_ok=True)
     tmp = DATA / (name + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     tmp.replace(DATA / name)
+
 
 def fetch_json(url, headers):
     req = urllib.request.Request(url, headers=headers, method="GET")
@@ -109,7 +213,7 @@ def provider_status():
             "enabled": bool(p.get("enabled", False)),
             "notes": p.get("notes")
         })
-    return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"ephemeral_render_filesystem","note":"Registration does not imply a working API adapter. Render Free data files are not persistent."}
+    return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem","note":"Provider registration does not imply a working API adapter."}
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status, payload):

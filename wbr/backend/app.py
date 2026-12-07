@@ -72,7 +72,6 @@ def fetch_espn_day(target_date):
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 SUPABASE_TABLE = os.environ.get("WBR_SUPABASE_TABLE", "wbr_state").strip()
-SUPABASE_CHUNK_ITEMS = 250
 
 def supabase_enabled():
     if bool(SUPABASE_URL) != bool(SUPABASE_SERVICE_ROLE_KEY):
@@ -167,6 +166,13 @@ def write_json(name, value):
     tmp = DATA / (name + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     tmp.replace(DATA / name)
+
+
+def fetch_json(url, headers):
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=25) as response:
+        body = response.read()
+        return json.loads(body.decode("utf-8")), dict(response.headers)
 
 def provider_status():
     # Use the registry shipped with this backend. Older builds referenced a

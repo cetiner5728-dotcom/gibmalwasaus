@@ -119,8 +119,21 @@ def read_json(name, default):
                 "order": "id.asc",
             })
             chunk_rows = supabase_request("GET", query=chunk_query) or []
-            if isinstance(count, int) and count >= 0:
-                chunk_rows = chunk_rows[:count]
+            if not isinstance(count, int) or count < 0:
+                raise RuntimeError("Invalid Supabase chunk count for " + name)
+            chunk_rows = chunk_rows[:count]
+            if len(chunk_rows) != count:
+                raise RuntimeError(
+                    "Incomplete Supabase chunks for " + name +
+                    ": expected " + str(count) + ", found " + str(len(chunk_rows))
+                )
+            expected_ids = [
+                name + "::chunk::" + str(index).zfill(5)
+                for index in range(count)
+            ]
+            actual_ids = [row.get("id") for row in chunk_rows]
+            if actual_ids != expected_ids:
+                raise RuntimeError("Supabase chunk sequence mismatch for " + name)
             result = []
             for row in chunk_rows:
                 part = row.get("payload")

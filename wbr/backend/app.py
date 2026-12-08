@@ -1046,27 +1046,40 @@ def execute_sync_job(job_id, body):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, status, payload):
+    def _send(self, status, payload, head_only=False):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Length", "0" if head_only else str(len(raw)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-WBR-Sync-Token")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        try:
-            self.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        if not head_only:
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-WBR-Sync-Token")
         self.end_headers()
+
+    def do_HEAD(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        health_payload = {
+            "status": "ok",
+            "service": "wbr-backend",
+            "mode": "provider-ready",
+            "data_dir_exists": DATA.exists(),
+        }
+        if path in ("/", "/health", "/api/v1/health"):
+            return self._send(200, health_payload, head_only=True)
+        return self._send(404, {"error": "not_found", "path": path}, head_only=True)
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1167,6 +1180,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send(502, {"error":"news_fetch_failed","message":str(e)[:220]})
         routes = {
+            "/": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
             "/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
             "/api/v1/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
             "/api/v1/sources": lambda: source_registry(),

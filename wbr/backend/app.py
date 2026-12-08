@@ -27,6 +27,7 @@ from wbr_sources.espn import normalize_response as normalize_espn_response
 from wbr_sources.fixture_csv import normalize_csv
 from wbr_moviodds_pipeline import process_moviodds_payload
 from wbr_odds_radar import build_odds_radar
+from wbr_keyless_intelligence import fetch_sleeper, fetch_opendota, fetch_stadium_weather, fetch_transfermarkt_news
 
 DATA = Path(os.environ.get("WBR_DATA_DIR", "data"))
 SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "") or os.environ.get("SPORTAPI_KEY", "")
@@ -638,6 +639,36 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._send(500, {"error":"pagination_failed","resource":resource,"message":str(e)[:250]})
 
+        if path in ("/api/v1/intelligence/sleeper", "/api/v1/intelligence/opendota"):
+            filename = "sleeper_intelligence.json" if path.endswith("sleeper") else "opendota_intelligence.json"
+            try:
+                refresh = (params.get("refresh") or ["0"])[0] == "1"
+                cached = read_json(filename, None)
+                if cached is None or refresh:
+                    cached = fetch_sleeper() if path.endswith("sleeper") else fetch_opendota()
+                    write_json(filename, cached)
+                return self._send(200, cached)
+            except Exception as e:
+                return self._send(502, {"error":"intelligence_fetch_failed","provider":"Sleeper" if path.endswith("sleeper") else "OpenDota","message":str(e)[:220]})
+        if path == "/api/v1/weather/stadium":
+            try:
+                lat=(params.get("latitude") or [None])[0]
+                lon=(params.get("longitude") or [None])[0]
+                kickoff=(params.get("kickoff") or [None])[0]
+                if lat is None or lon is None or not kickoff:
+                    return self._send(400, {"error":"missing_parameters","required":["latitude","longitude","kickoff"]})
+                return self._send(200, fetch_stadium_weather(lat,lon,kickoff,(params.get("timezone") or ["auto"])[0]))
+            except Exception as e:
+                return self._send(502, {"error":"weather_fetch_failed","message":str(e)[:220]})
+        if path == "/api/v1/news/transfermarkt":
+            try:
+                country=(params.get("country") or ["at"])[0]
+                limit=(params.get("limit") or ["30"])[0]
+                payload=fetch_transfermarkt_news(country,limit)
+                write_json("transfermarkt_news_"+country+".json",payload)
+                return self._send(200,payload)
+            except Exception as e:
+                return self._send(502, {"error":"news_fetch_failed","message":str(e)[:220]})
         routes = {
             "/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
             "/api/v1/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},

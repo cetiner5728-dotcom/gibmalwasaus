@@ -29,7 +29,8 @@ from wbr_moviodds_pipeline import process_moviodds_payload
 from wbr_odds_radar import build_odds_radar
 
 DATA = Path(os.environ.get("WBR_DATA_DIR", "data"))
-SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "")
+SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "") or os.environ.get("SPORTAPI_KEY", "")
+API_FOOTBALL_KEY = os.environ.get("APIFOOTBALL_API_KEY", "") or os.environ.get("API_FOOTBALL_KEY", "") or os.environ.get("APISPORTS_KEY", "")
 MOVIODDS_KEY = os.environ.get("MOVIODDS_API_KEY", "")
 PUNTERSEDGE_KEY = os.environ.get("PUNTERSEDGE_API_KEY", "")
 SYNC_TOKEN = os.environ.get("WBR_SYNC_TOKEN", "")
@@ -138,6 +139,41 @@ def fetch_legacy_keyless_providers(target_date):
         except Exception as exc:
             reports.append({"provider":"OpenLigaDB:"+league,"status":"ERROR","message":str(exc)[:240]})
     return batches, reports
+
+
+
+def fetch_api_football_live():
+    """Fetch real live football fixtures from API-Sports v3 when a key is configured."""
+    if not API_FOOTBALL_KEY:
+        return None, {"provider":"API-Football","status":"MISSING_SERVER_SECRET"}
+    try:
+        payload, headers = fetch_json(
+            "https://v3.football.api-sports.io/fixtures?live=all",
+            {"x-apisports-key":API_FOOTBALL_KEY,"x-rapidapi-key":API_FOOTBALL_KEY,
+             "Accept":"application/json","User-Agent":"WBR-ApiFootball-Adapter/1.0"})
+        items = payload.get("response", []) if isinstance(payload,dict) else []
+        rows = []
+        for item in items if isinstance(items,list) else []:
+            if not isinstance(item,dict): continue
+            fixture=item.get("fixture") or {}; teams=item.get("teams") or {}
+            home=teams.get("home") or {}; away=teams.get("away") or {}
+            league=item.get("league") or {}; goals=item.get("goals") or {}
+            fid=fixture.get("id"); kickoff=fixture.get("date")
+            if fid is None or not home.get("name") or not away.get("name") or not kickoff: continue
+            rows.append({"provider":"API-Football","source":"API-Football",
+                "sport":"football","source_match_id":str(fid),"provider_match_id":str(fid),
+                "provider_match_key":"API-Football:"+str(fid),"kickoff_utc":str(kickoff),
+                "home_team_original":str(home["name"]),"away_team_original":str(away["name"]),
+                "competition_name":league.get("name"),"status":(fixture.get("status") or {}).get("short"),
+                "home_score":goals.get("home"),"away_score":goals.get("away"),
+                "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
+        return {"provider":"API-Football","matches":rows}, {
+            "provider":"API-Football","status":"OK" if rows else "EMPTY",
+            "fixtures":len(rows),"http_status":200}
+    except urllib.error.HTTPError as exc:
+        return None, {"provider":"API-Football","status":"HTTP_ERROR","http_status":exc.code}
+    except Exception as exc:
+        return None, {"provider":"API-Football","status":"ERROR","message":str(exc)[:240]}
 
 
 def fetch_espn_day(target_date):
@@ -441,6 +477,11 @@ class Handler(BaseHTTPRequestHandler):
                     result["providers"].append({"provider":"SportAPI.ai","status":"OK","fixtures":len(normalized),"rate_limit_remaining":headers.get("X-RateLimit-Remaining")})
                 except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
                 except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
+        if body.get("api_football", True):
+            api_fb_batch, api_fb_report = fetch_api_football_live()
+            if api_fb_batch is not None:
+                batches.append(api_fb_batch)
+            result["providers"].append(api_fb_report)
         if body.get("espn", True):
             espn_batches,espn_reports=fetch_espn_day(target_date)
             batches.extend(espn_batches); result["providers"].extend(espn_reports)

@@ -35,6 +35,14 @@ try:
         if _function is not None:
             print("WBR_SYNC_FUNCTION " + _name, flush=True)
             print(inspect.getsource(_function), flush=True)
+    _builder = getattr(_wbr_sync_module, "build_canonical_schedule", None)
+    if _builder is not None:
+        _resolver_globals = _builder.__globals__
+        for _name in ("normalize_match", "resolve_matches"):
+            _function = _resolver_globals.get(_name)
+            if inspect.isfunction(_function):
+                print("WBR_SYNC_FUNCTION " + _name, flush=True)
+                print(inspect.getsource(_function), flush=True)
     print("WBR_SYNC_ALGORITHM_SOURCE_END", flush=True)
 except Exception as _source_error:
     print("WBR_SYNC_ALGORITHM_SOURCE_UNAVAILABLE " + str(_source_error)[:200], flush=True)

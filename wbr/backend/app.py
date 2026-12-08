@@ -592,7 +592,7 @@ def provider_status():
             "integration_status": "adapter_added_runtime_smoke_test_pending",
             "status": "CODE_ADDED_KEYLESS_RUNTIME_TEST_PENDING",
             "enabled": True,
-            "notes": "Public-domain current-season fixture/results JSON; no API key; not a live-score or odds feed. Local kickoff times are converted only when an explicit UTC offset or configured league timezone is available."
+            "notes": "Public-domain current-season fixture/results JSON; no API key; repository refresh does not guarantee upstream freshness; not a live-score or odds feed. Local kickoff times are converted only when an explicit UTC offset or configured league timezone is available."
         })
     return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem","note":"Provider registration does not imply a working API adapter."}
 

@@ -143,18 +143,20 @@ ACTIVE_SYNC_JOB_ID = None
 MAX_SYNC_JOBS = 100
 CANONICAL_MATCHES_CACHE = None
 CANONICAL_MATCHES_CACHE_AT = 0.0
+CANONICAL_MATCHES_CACHE_LOCK = threading.Lock()
 
 def get_canonical_matches_cached():
     global CANONICAL_MATCHES_CACHE, CANONICAL_MATCHES_CACHE_AT
-    now = time.monotonic()
-    if CANONICAL_MATCHES_CACHE is not None and now - CANONICAL_MATCHES_CACHE_AT < 30:
-        return CANONICAL_MATCHES_CACHE
-    records = read_json("canonical_matches.json", [])
-    if not isinstance(records, list):
-        raise RuntimeError("canonical_matches.json is not an array")
-    CANONICAL_MATCHES_CACHE = records
-    CANONICAL_MATCHES_CACHE_AT = now
-    return records
+    with CANONICAL_MATCHES_CACHE_LOCK:
+        now = time.monotonic()
+        if CANONICAL_MATCHES_CACHE is not None and now - CANONICAL_MATCHES_CACHE_AT < 30:
+            return CANONICAL_MATCHES_CACHE
+        records = read_json("canonical_matches.json", [])
+        if not isinstance(records, list):
+            raise RuntimeError("canonical_matches.json is not an array")
+        CANONICAL_MATCHES_CACHE = records
+        CANONICAL_MATCHES_CACHE_AT = now
+        return records
 
 def rebuild_canonical(matches):
     from wbr_canonical_schedule import build_canonical_schedule

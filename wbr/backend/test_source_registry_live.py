@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+import sys
+sys.path.insert(0, str(Path("wbr/backend").resolve()))
 
 spec = importlib.util.spec_from_file_location("wbr_app", "wbr/backend/app.py")
 app = importlib.util.module_from_spec(spec)

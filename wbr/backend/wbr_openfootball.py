@@ -27,8 +27,8 @@ LEAGUE_TIMEZONES = {
 }
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 TIME_RE = re.compile(
-    r"^(?P<hour>\\d{1,2}):(?P<minute>\\d{2})"
-    r"(?:\\s+UTC(?P<sign>[+-])(?P<offset_hour>\\d{1,2})(?::?(?P<offset_minute>\\d{2}))?)?$",
+    r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})"
+    r"(?:\s+UTC(?P<sign>[+-])(?P<offset_hour>\d{1,2})(?::?(?P<offset_minute>\d{2}))?)?$",
     re.IGNORECASE,
 )
 
@@ -138,7 +138,7 @@ def fetch_openfootball_day(target_date, season="2026-27", league_codes=None):
     """Fetch a bounded set of current-season league files; no API key required."""
     date.fromisoformat(str(target_date))
     season = str(season).strip()
-    if not re.fullmatch(r"\\d{4}-\\d{2}", season):
+    if not re.fullmatch(r"\d{4}-\d{2}", season):
         raise ValueError("season must use YYYY-YY format")
 
     codes = tuple(league_codes or DEFAULT_LEAGUES)
@@ -148,7 +148,7 @@ def fetch_openfootball_day(target_date, season="2026-27", league_codes=None):
     headers = {"Accept": "application/json", "User-Agent": "WorldBettingRadar/1.0"}
 
     for code in codes:
-        if not re.fullmatch(r"[a-z]{2}\\.\\d+", str(code)):
+        if not re.fullmatch(r"[a-z]{2}\.\d+", str(code)):
             reports.append({"provider": "OpenFootball", "league": str(code), "status": "INVALID_LEAGUE_CODE"})
             continue
         url = f"{BASE_URL}/{season}/{code}.json"

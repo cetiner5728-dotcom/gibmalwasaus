@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """WBR backend bridge with server-side provider sync. No synthetic data."""
 import json, os, csv, io, re, time, threading, uuid, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -406,13 +407,12 @@ def fetch_football_data_org(target_date):
 
 
 def fetch_api_ninjas_football(target_date):
-    """Fetch date-scoped soccer fixtures from documented API Ninjas league endpoints."""
+    """Fetch league fixtures concurrently with bounded workers and per-request timeout."""
     if not API_NINJAS_KEY:
         return [], {"provider":"API Ninjas","status":"MISSING_SERVER_SECRET"}
     leagues = ("bundesliga", "austrianbundesliga", "epl", "laliga", "seriea", "ligue1", "ucl")
-    batches, league_reports = [], []
-    total = 0
-    for league in leagues:
+
+    def fetch_league(league):
         try:
             url = "https://api.api-ninjas.com/v1/soccermatches?" + urlencode({"league":league,"date":target_date})
             payload, _ = fetch_json(url, {"X-Api-Key":API_NINJAS_KEY,"Accept":"application/json","User-Agent":"WorldBettingRadar/1.0"})
@@ -432,33 +432,41 @@ def fetch_api_ninjas_football(target_date):
                     "competition_name":league,"competition_id":league,"status":item.get("status"),
                     "home_score":item.get("home_score"),"away_score":item.get("away_score"),
                     "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
-            batches.append({"provider":"API Ninjas:"+league,"matches":rows})
-            total += len(rows)
-            league_reports.append({"league":league,"status":"OK" if rows else "EMPTY","fixtures":len(rows)})
+            return {"provider":"API Ninjas:"+league,"matches":rows}, {"league":league,"status":"OK" if rows else "EMPTY","fixtures":len(rows)}
         except urllib.error.HTTPError as exc:
-            league_reports.append({"league":league,"status":"HTTP_ERROR","http_status":exc.code})
+            return None, {"league":league,"status":"HTTP_ERROR","http_status":exc.code}
         except Exception as exc:
-            league_reports.append({"league":league,"status":"ERROR","message":str(exc)[:180]})
-    statuses=[x["status"] for x in league_reports]
-    overall="OK" if any(x=="OK" for x in statuses) else ("EMPTY" if all(x=="EMPTY" for x in statuses) else "PARTIAL_ERROR")
-    return batches, {"provider":"API Ninjas","status":overall,"fixtures":total,"leagues":league_reports}
+            return None, {"league":league,"status":"ERROR","message":str(exc)[:180]}
 
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="wbr-ninjas") as pool:
+        results = list(pool.map(fetch_league, leagues))
+    batches = [batch for batch, _ in results if batch is not None]
+    reports = [report for _, report in results]
+    total = sum(report.get("fixtures",0) for report in reports)
+    statuses=[report["status"] for report in reports]
+    overall="OK" if any(x=="OK" for x in statuses) else ("EMPTY" if all(x=="EMPTY" for x in statuses) else "PARTIAL_ERROR")
+    return batches, {"provider":"API Ninjas","status":overall,"fixtures":total,"leagues":reports}
 
 def fetch_espn_day(target_date):
-    batches=[]; reports=[]
+    """Fetch configured ESPN leagues concurrently; one slow league cannot serialize the full feed."""
     date_compact=target_date.replace("-", "")
-    for league in ESPN_LEAGUES:
+
+    def fetch_league(league):
         url=f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={date_compact}"
         try:
-            payload, headers=fetch_json(url, {"Accept":"application/json", "User-Agent":"WBR/1.0"})
+            payload, _=fetch_json(url, {"Accept":"application/json", "User-Agent":"WBR/1.0"})
             normalized=normalize_espn_response(payload)
-            batches.append({"provider":f"ESPN:{league}","matches":normalized["matches"]})
-            reports.append({"provider":f"ESPN:{league}","status":"OK" if normalized["count"] else "EMPTY","fixtures":normalized["count"],"rejected":len(normalized["rejected"]),"query_date":target_date})
-        except urllib.error.HTTPError as e:
-            reports.append({"provider":f"ESPN:{league}","status":"HTTP_ERROR","http_status":e.code})
-        except Exception as e:
-            reports.append({"provider":f"ESPN:{league}","status":"ERROR","message":str(e)[:250]})
-    return batches,reports
+            return {"provider":f"ESPN:{league}","matches":normalized["matches"]}, {
+                "provider":f"ESPN:{league}","status":"OK" if normalized["count"] else "EMPTY",
+                "fixtures":normalized["count"],"rejected":len(normalized["rejected"]),"query_date":target_date}
+        except urllib.error.HTTPError as exc:
+            return None, {"provider":f"ESPN:{league}","status":"HTTP_ERROR","http_status":exc.code}
+        except Exception as exc:
+            return None, {"provider":f"ESPN:{league}","status":"ERROR","message":str(exc)[:250]}
+
+    with ThreadPoolExecutor(max_workers=min(6,max(1,len(ESPN_LEAGUES))), thread_name_prefix="wbr-espn") as pool:
+        results=list(pool.map(fetch_league, ESPN_LEAGUES))
+    return [batch for batch,_ in results if batch is not None], [report for _,report in results]
 
 # Supabase is the durable store for the Frankfurt deployment. Local files remain
 # a development fallback only; when Supabase is configured, failures are raised
@@ -597,7 +605,7 @@ def write_json(name, value):
 
 def fetch_json(url, headers):
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=25) as response:
+    with urllib.request.urlopen(req, timeout=8) as response:
         body = response.read()
         return json.loads(body.decode("utf-8")), dict(response.headers)
 

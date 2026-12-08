@@ -1,4 +1,6 @@
 import importlib.util
+import http.client
+import threading
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 import sys
@@ -56,3 +58,25 @@ with tempfile.TemporaryDirectory() as tmp:
     })
     assert not any(p.get("provider") == "Open-Matchday" for p in empty_sync["providers"])
 print("WBR live sync skips historical Open-Matchday import by default.")
+
+# Render/platform health probes must succeed for both GET and HEAD on the root.
+server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+server_thread.start()
+try:
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+    connection.request("GET", "/")
+    root_get = connection.getresponse()
+    root_body = root_get.read()
+    assert root_get.status == 200, f"GET / expected 200, got {root_get.status}"
+    assert b'"status": "ok"' in root_body, "GET / did not return the health payload"
+    connection.request("HEAD", "/")
+    root_head = connection.getresponse()
+    assert root_head.status == 200, f"HEAD / expected 200, got {root_head.status}"
+    assert root_head.read() == b"", "HEAD / must not return a response body"
+    connection.close()
+finally:
+    server.shutdown()
+    server.server_close()
+    server_thread.join(timeout=3)
+print("WBR root GET/HEAD health probe tests passed.")

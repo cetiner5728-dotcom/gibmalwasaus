@@ -45,6 +45,85 @@ def rebuild_canonical(matches):
     from wbr_canonical_schedule import build_canonical_schedule
     return build_canonical_schedule(matches)
 
+def build_asian_derived_statistics(matches):
+    """Derive transparent team form metrics from completed match scores only.
+
+    These are result-derived metrics, not provider-supplied shot/xG/player statistics.
+    Missing scores are ignored, never converted to zero.
+    """
+    import re
+    asian_terms = (
+        "asia", "j1", "j2", "j3", "japan", "jp1", "china", "cn1", "csl",
+        "saudi", "sa1", "indian super", "isl", "thai", "korea", "k-league",
+        "afc", "a-league", "aleague", "qatar", "uae", "emirates",
+    )
+    teams = {}
+    seen = set()
+    for match in matches if isinstance(matches, list) else []:
+        if not isinstance(match, dict):
+            continue
+        competition = str(match.get("competition_name") or match.get("competition_id") or "")
+        provider = str(match.get("provider") or match.get("source") or "")
+        haystack = (competition + " " + str(match.get("competition_id") or "") + " " + provider).casefold()
+        if not any(term in haystack for term in asian_terms):
+            continue
+        home = str(match.get("home_team_original") or match.get("home_team") or "").strip()
+        away = str(match.get("away_team_original") or match.get("away_team") or "").strip()
+        try:
+            hs, aws = match.get("home_score"), match.get("away_score")
+            if hs is None or aws is None:
+                continue
+            hs, aws = int(hs), int(aws)
+            if hs < 0 or aws < 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        kickoff = str(match.get("kickoff_utc") or match.get("date") or "")
+        comp_id = str(match.get("competition_id") or competition)
+        match_key = str(match.get("canonical_match_id") or match.get("provider_match_key") or
+                        (comp_id + "|" + kickoff + "|" + home.casefold() + "|" + away.casefold()))
+        if match_key in seen or not home or not away:
+            continue
+        seen.add(match_key)
+        for team, opponent, gf, ga, venue in (
+            (home, away, hs, aws, "home"), (away, home, aws, hs, "away")
+        ):
+            key = (comp_id, team.casefold())
+            row = teams.setdefault(key, {"competition_id": comp_id, "competition": competition,
+                "team": team, "matches": []})
+            row["matches"].append({"date": kickoff, "opponent": opponent, "venue": venue,
+                "gf": gf, "ga": ga})
+    output = []
+    for row in teams.values():
+        games = sorted(row["matches"], key=lambda x: x["date"])
+        wins = sum(g["gf"] > g["ga"] for g in games)
+        draws = sum(g["gf"] == g["ga"] for g in games)
+        losses = len(games) - wins - draws
+        gf = sum(g["gf"] for g in games)
+        ga = sum(g["ga"] for g in games)
+        last5 = games[-5:]
+        form = "".join("W" if g["gf"] > g["ga"] else "D" if g["gf"] == g["ga"] else "L" for g in last5)
+        output.append({
+            "competition_id": row["competition_id"], "competition": row["competition"],
+            "team": row["team"], "played": len(games), "wins": wins, "draws": draws,
+            "losses": losses, "goals_for": gf, "goals_against": ga,
+            "goal_difference": gf - ga, "points": wins * 3 + draws,
+            "clean_sheets": sum(g["ga"] == 0 for g in games),
+            "btts": sum(g["gf"] > 0 and g["ga"] > 0 for g in games),
+            "over_2_5": sum(g["gf"] + g["ga"] > 2.5 for g in games),
+            "home_played": sum(g["venue"] == "home" for g in games),
+            "away_played": sum(g["venue"] == "away" for g in games),
+            "last5_form": form, "last5_matches": len(last5),
+            "data_basis": "derived_from_completed_results",
+            "detail_stats_available": False,
+        })
+    return {"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "metric_scope": "Asian competitions detected in stored match records",
+            "records": output,
+            "limitations": ["No shot counts, xG, player statistics, lineups or possession are inferred.",
+                            "Only completed matches with explicit numeric scores are included."]}
+
+
 def persist_fixture_batches(batches, stamp):
     existing = read_json("matches.json", [])
     applied = apply_provider_batches(existing, batches)
@@ -53,6 +132,9 @@ def persist_fixture_batches(batches, stamp):
     write_json("matches.json", matches)
     write_json("canonical_matches.json", canonical.get("matches", []))
     write_json("canonical_schedule_report.json", canonical)
+    # Rebuild Asian team form from the accumulated, score-verified match history.
+    # This supplements missing provider statistics without inventing shot/xG/player data.
+    write_json("asian_derived_statistics.json", build_asian_derived_statistics(matches))
     return applied
 
 

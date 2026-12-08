@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """WBR backend bridge with server-side provider sync. No synthetic data."""
-import json, os, csv, io, re, threading, uuid, urllib.request, urllib.error
+import json, os, csv, io, re, time, threading, uuid, urllib.request, urllib.error
 from datetime import datetime, timezone, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -469,9 +469,23 @@ def supabase_request(method, query="", payload=None, prefer=None):
     if prefer:
         headers["Prefer"] = prefer
     request = urllib.request.Request(endpoint, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=30) as response:
-        raw = response.read()
-        return json.loads(raw.decode("utf-8")) if raw else None
+    retryable = {429, 500, 502, 503, 504}
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read()
+                return json.loads(raw.decode("utf-8")) if raw else None
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(1000).decode("utf-8", "replace")
+            if exc.code in retryable and attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise RuntimeError("Supabase REST " + str(exc.code) + ": " + detail[:700]) from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise RuntimeError("Supabase connection failed: " + str(exc)[:400]) from exc
 
 def read_json(name, default):
     if supabase_enabled():
@@ -488,9 +502,10 @@ def read_json(name, default):
         )
         if is_chunked:
             count = root.get("chunks", root.get("chunk_count", root.get("total_chunks")))
+            chunk_prefix = str(root.get("chunk_prefix") or (name + "::chunk::"))
             chunk_query = urlencode({
                 "select": "id,payload",
-                "id": "like." + name + "::chunk::%",
+                "id": "like." + chunk_prefix + "%",
                 "order": "id.asc",
             })
             chunk_rows = supabase_request("GET", query=chunk_query) or []
@@ -503,7 +518,7 @@ def read_json(name, default):
                     ": expected " + str(count) + ", found " + str(len(chunk_rows))
                 )
             expected_ids = [
-                name + "::chunk::" + str(index).zfill(5)
+                chunk_prefix + str(index).zfill(5)
                 for index in range(count)
             ]
             actual_ids = [row.get("id") for row in chunk_rows]
@@ -526,35 +541,40 @@ def read_json(name, default):
 def write_json(name, value):
     if supabase_enabled():
         if isinstance(value, list):
-            # Keep the existing Frankfurt chunk size and legacy manifest keys
-            # so the app's current SQL diagnostics and stored datasets stay compatible.
-            chunk_size = 100
+            # Immutable versioned chunks; commit by switching the manifest last.
+            # This keeps the previous complete dataset readable if any chunk fails.
+            chunk_size = 50
+            chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
             chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
+            for index, chunk in enumerate(chunks):
+                record = {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
+                supabase_request(
+                    "POST", payload=[record],
+                    prefer="resolution=merge-duplicates,return=minimal",
+                )
             root = {
                 "__wbr_chunked__": True,
                 "chunks": len(chunks),
                 "kind": "array",
+                "chunk_prefix": chunk_prefix,
+                "total_items": len(value),
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
             }
-            records = [{"id": name, "payload": root}]
-            records.extend({
-                "id": name + "::chunk::" + str(index).zfill(5),
-                "payload": chunk,
-            } for index, chunk in enumerate(chunks))
+            # Manifest-last commit point: readers see old or new complete version.
+            supabase_request(
+                "POST", payload=[{"id": name, "payload": root}],
+                prefer="resolution=merge-duplicates,return=minimal",
+            )
         else:
-            records = [{"id": name, "payload": value}]
-        # Upsert root and chunks together. Old surplus chunks are intentionally
-        # left untouched; no existing rows are deleted.
-        supabase_request(
-            "POST",
-            payload=records,
-            prefer="resolution=merge-duplicates,return=minimal",
-        )
+            supabase_request(
+                "POST", payload=[{"id": name, "payload": value}],
+                prefer="resolution=merge-duplicates,return=minimal",
+            )
         return
     DATA.mkdir(parents=True, exist_ok=True)
     tmp = DATA / (name + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
     tmp.replace(DATA / name)
-
 
 def fetch_json(url, headers):
     req = urllib.request.Request(url, headers=headers, method="GET")

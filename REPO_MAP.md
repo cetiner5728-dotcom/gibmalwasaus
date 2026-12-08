@@ -908,11 +908,16 @@ completed = [key for key, value in SYNC_JOBS.items() if value.get("status") in (
 ⋮----
 class Handler(BaseHTTPRequestHandler)
 ⋮----
-def _send(self, status, payload)
+def _send(self, status, payload, head_only=False)
 ⋮----
 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 ⋮----
 def do_OPTIONS(self)
+⋮----
+def do_HEAD(self)
+⋮----
+path = urlparse(self.path).path.rstrip("/") or "/"
+health_payload = {
 ⋮----
 def do_GET(self)
 ⋮----
@@ -1375,6 +1380,17 @@ query = parse_qs(urlparse(url).query)
 # A normal live sync must not perform the slow historical Open-Matchday CSV import.
 ⋮----
 empty_sync = app.perform_sync({
+⋮----
+# Render/platform health probes must succeed for both GET and HEAD on the root.
+server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+⋮----
+connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+⋮----
+root_get = connection.getresponse()
+root_body = root_get.read()
+⋮----
+root_head = connection.getresponse()
 ````
 
 ## File: wbr/backend/WBR_BACKEND_INTEGRATION_PLAN.md

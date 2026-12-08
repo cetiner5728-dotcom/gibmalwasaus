@@ -51,14 +51,39 @@ def rebuild_canonical(matches):
     return build_canonical_schedule(matches)
 
 def persist_fixture_batches(batches, stamp):
-    existing = read_json("matches.json", [])
-    applied = apply_provider_batches(existing, batches)
-    matches = applied["matches"]
-    canonical = applied["canonical_schedule"]
-    write_json("matches.json", matches)
-    write_json("canonical_matches.json", canonical.get("matches", []))
-    write_json("canonical_schedule_report.json", canonical)
-    return applied
+    started = time.monotonic()
+    stage = "read_existing_matches"
+    try:
+        print(json.dumps({"event":"wbr_fixture_merge_stage","stage":stage,"incoming_batches":len(batches)}, ensure_ascii=False), flush=True)
+        existing = read_json("matches.json", [])
+        print(json.dumps({"event":"wbr_fixture_merge_stage_done","stage":stage,"existing_matches":len(existing)}, ensure_ascii=False), flush=True)
+
+        stage = "apply_provider_batches"
+        applied = apply_provider_batches(existing, batches)
+        matches = applied["matches"]
+        canonical = applied["canonical_schedule"]
+        canonical_matches = canonical.get("matches", [])
+        print(json.dumps({"event":"wbr_fixture_merge_stage_done","stage":stage,
+            "source_matches":len(matches),"canonical_matches":len(canonical_matches),
+            "provider_count":applied.get("provider_count")}, ensure_ascii=False), flush=True)
+
+        for name, value in (
+            ("matches.json", matches),
+            ("canonical_matches.json", canonical_matches),
+            ("canonical_schedule_report.json", canonical),
+        ):
+            stage = "write:" + name
+            count = len(value) if isinstance(value, list) else None
+            print(json.dumps({"event":"wbr_fixture_merge_stage","stage":stage,"records":count}, ensure_ascii=False), flush=True)
+            write_json(name, value)
+            print(json.dumps({"event":"wbr_fixture_merge_stage_done","stage":stage,
+                "records":count,"duration_ms":round((time.monotonic()-started)*1000)}, ensure_ascii=False), flush=True)
+
+        return applied
+    except Exception as exc:
+        print(json.dumps({"event":"wbr_fixture_merge_stage_failed","stage":stage,
+            "duration_ms":round((time.monotonic()-started)*1000),"error":str(exc)[:300]}, ensure_ascii=False), flush=True)
+        raise RuntimeError(stage + ": " + str(exc)[:400]) from exc
 
 
 def fetch_open_matchday(season="2627", offset=0, limit=15):

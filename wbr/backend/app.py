@@ -579,12 +579,24 @@ def write_json(name, value):
             chunk_size = 50
             chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
             chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
-            for index, chunk in enumerate(chunks):
+
+            def write_chunk(item):
+                index, chunk = item
                 record = {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
                 supabase_request(
                     "POST", payload=[record],
                     prefer="resolution=merge-duplicates,return=minimal",
                 )
+
+            # Bounded parallel writes retain the manifest-last atomic commit:
+            # the previous dataset stays visible until every new chunk is stored.
+            if chunks:
+                with ThreadPoolExecutor(
+                    max_workers=min(4, len(chunks)),
+                    thread_name_prefix="wbr-supabase-chunk",
+                ) as pool:
+                    list(pool.map(write_chunk, enumerate(chunks)))
+
             root = {
                 "__wbr_chunked__": True,
                 "chunks": len(chunks),

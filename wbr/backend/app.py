@@ -32,6 +32,7 @@ DATA = Path(os.environ.get("WBR_DATA_DIR", "data"))
 SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "") or os.environ.get("SPORTAPI_KEY", "")
 API_FOOTBALL_KEY = os.environ.get("APIFOOTBALL_API_KEY", "") or os.environ.get("API_FOOTBALL_KEY", "") or os.environ.get("APISPORTS_KEY", "")
 FOOTBALL_DATA_KEY = os.environ.get("FOOTBALL_DATA_ORG_API_KEY", "") or os.environ.get("FOOTBALL_DATA_API_KEY", "") or os.environ.get("FOOTBALL_DATA_TOKEN", "")
+API_NINJAS_KEY = os.environ.get("API_NINJAS_API_KEY", "") or os.environ.get("API_NINJAS_KEY", "")
 MOVIODDS_KEY = os.environ.get("MOVIODDS_API_KEY", "")
 PUNTERSEDGE_KEY = os.environ.get("PUNTERSEDGE_API_KEY", "")
 SYNC_TOKEN = os.environ.get("WBR_SYNC_TOKEN", "")
@@ -214,6 +215,46 @@ def fetch_football_data_org(target_date):
         return None, {"provider":"football-data.org","status":"HTTP_ERROR","http_status":exc.code}
     except Exception as exc:
         return None, {"provider":"football-data.org","status":"ERROR","message":str(exc)[:240]}
+
+
+
+def fetch_api_ninjas_football(target_date):
+    """Fetch date-scoped soccer fixtures from documented API Ninjas league endpoints."""
+    if not API_NINJAS_KEY:
+        return [], {"provider":"API Ninjas","status":"MISSING_SERVER_SECRET"}
+    leagues = ("bundesliga", "austrianbundesliga", "epl", "laliga", "seriea", "ligue1", "ucl")
+    batches, league_reports = [], []
+    total = 0
+    for league in leagues:
+        try:
+            url = "https://api.api-ninjas.com/v1/soccermatches?" + urlencode({"league":league,"date":target_date})
+            payload, _ = fetch_json(url, {"X-Api-Key":API_NINJAS_KEY,"Accept":"application/json","User-Agent":"WorldBettingRadar/1.0"})
+            if not isinstance(payload,list):
+                raise ValueError("Unexpected API Ninjas response shape")
+            rows = []
+            for item in payload:
+                if not isinstance(item,dict): continue
+                home=item.get("home_team") or {}; away=item.get("away_team") or {}
+                kickoff=item.get("start_time"); game_id=item.get("game_id")
+                if not kickoff or not game_id or not home.get("name") or not away.get("name"): continue
+                rows.append({"provider":"API Ninjas","source":"API Ninjas","sport":"football",
+                    "source_match_id":str(game_id),"provider_match_id":str(game_id),
+                    "provider_match_key":"API-Ninjas:"+str(game_id),"kickoff_utc":str(kickoff),
+                    "home_team_original":str(home["name"]),"away_team_original":str(away["name"]),
+                    "home_team_id":home.get("team_id"),"away_team_id":away.get("team_id"),
+                    "competition_name":league,"competition_id":league,"status":item.get("status"),
+                    "home_score":item.get("home_score"),"away_score":item.get("away_score"),
+                    "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
+            batches.append({"provider":"API Ninjas:"+league,"matches":rows})
+            total += len(rows)
+            league_reports.append({"league":league,"status":"OK" if rows else "EMPTY","fixtures":len(rows)})
+        except urllib.error.HTTPError as exc:
+            league_reports.append({"league":league,"status":"HTTP_ERROR","http_status":exc.code})
+        except Exception as exc:
+            league_reports.append({"league":league,"status":"ERROR","message":str(exc)[:180]})
+    statuses=[x["status"] for x in league_reports]
+    overall="OK" if any(x=="OK" for x in statuses) else ("EMPTY" if all(x=="EMPTY" for x in statuses) else "PARTIAL_ERROR")
+    return batches, {"provider":"API Ninjas","status":overall,"fixtures":total,"leagues":league_reports}
 
 
 def fetch_espn_day(target_date):
@@ -517,6 +558,10 @@ class Handler(BaseHTTPRequestHandler):
                     result["providers"].append({"provider":"SportAPI.ai","status":"OK","fixtures":len(normalized),"rate_limit_remaining":headers.get("X-RateLimit-Remaining")})
                 except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
                 except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
+        if body.get("api_ninjas", True):
+            ninjas_batches, ninjas_report = fetch_api_ninjas_football(target_date)
+            batches.extend(ninjas_batches)
+            result["providers"].append(ninjas_report)
         if body.get("football_data_org", True):
             fd_batch, fd_report = fetch_football_data_org(target_date)
             if fd_batch is not None:

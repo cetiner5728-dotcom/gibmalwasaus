@@ -180,10 +180,19 @@ def persist_fixture_batches(batches, stamp):
             "source_matches":len(matches),"canonical_matches":len(canonical_matches),
             "provider_count":applied.get("provider_count")}, ensure_ascii=False), flush=True)
 
+        # Keep the full match corpus in its dedicated chunked resources. The
+        # canonical schedule report is metadata/diagnostics only: embedding the
+        # complete 4k+ match array a second time in one JSONB row makes Supabase
+        # time out while parsing/upserting the oversized payload.
+        canonical_report = dict(canonical) if isinstance(canonical, dict) else {}
+        canonical_report.pop("matches", None)
+        canonical_report["matches_count"] = len(canonical_matches)
+        canonical_report["matches_resource"] = "canonical_matches.json"
+
         for name, value in (
             ("matches.json", matches),
             ("canonical_matches.json", canonical_matches),
-            ("canonical_schedule_report.json", canonical),
+            ("canonical_schedule_report.json", canonical_report),
         ):
             stage = "write:" + name
             count = len(value) if isinstance(value, list) else None

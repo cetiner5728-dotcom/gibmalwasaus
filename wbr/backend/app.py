@@ -236,7 +236,39 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        path = urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        params = parse_qs(parsed.query)
+
+        # Read-only pagination over the complete durable arrays. The response
+        # contract matches the Frankfurt frontend bridge and never truncates
+        # the underlying Supabase records.
+        if path in ("/api/v1/matches/page", "/api/v1/matches/canonical/page"):
+            is_canonical = path == "/api/v1/matches/canonical/page"
+            resource = "canonicalMatches" if is_canonical else "matches"
+            filename = "canonical_matches.json" if is_canonical else "matches.json"
+            try:
+                limit = int((params.get("limit") or ["100"])[0])
+                offset = int((params.get("offset") or ["0"])[0])
+                if limit < 1 or offset < 0:
+                    raise ValueError("limit must be positive and offset must be non-negative")
+                limit = min(limit, 500)
+                records = read_json(filename, [])
+                if not isinstance(records, list):
+                    raise RuntimeError("Stored " + resource + " payload is not an array")
+                total = len(records)
+                items = records[offset:offset + limit]
+                return self._send(200, {
+                    "resource": resource,
+                    "items": items,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": offset + len(items) < total,
+                })
+            except Exception as e:
+                return self._send(500, {"error":"pagination_failed","resource":resource,"message":str(e)[:250]})
+
         routes = {
             "/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
             "/api/v1/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
@@ -244,6 +276,16 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/matches": lambda: read_json("matches.json", []),
             "/api/v1/odds": lambda: read_json("odds.json", []),
             "/api/v1/forecasts": lambda: read_json("forecasts.json", []),
+            "/api/v1/forecast-status": lambda: read_json("forecast_status.json", {
+                "status": "NO_FORECAST_STATUS",
+                "message": "No forecast run status has been stored by this backend yet.",
+            }),
+            "/api/v1/forecast-diagnostics": lambda: read_json("forecast_diagnostics.json", {
+                "status": "NO_DIAGNOSTICS_RECORDED",
+                "canonical_matches_count": len(read_json("canonical_matches.json", [])),
+                "forecast_records_count": len(read_json("forecasts.json", [])),
+                "message": "Diagnostics are not yet persisted by this backend; counts reflect the stored datasets.",
+            }),
             "/api/v1/providers": lambda: provider_status(),
             "/api/v1/provider-status": lambda: provider_status(),
             "/api/v1/matches/canonical": lambda: read_json("canonical_matches.json", []),

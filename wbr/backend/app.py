@@ -28,8 +28,13 @@ from wbr_sync_coordinator import apply_provider_batches
 # Logs only the implementation of the imported merge function, never runtime data or secrets.
 try:
     import inspect
+    import wbr_sync_coordinator as _wbr_sync_module
     print("WBR_SYNC_ALGORITHM_SOURCE_BEGIN", flush=True)
-    print(inspect.getsource(apply_provider_batches), flush=True)
+    for _name in ("apply_provider_batches", "merge_fixture_snapshot", "build_canonical_schedule"):
+        _function = getattr(_wbr_sync_module, _name, None)
+        if _function is not None:
+            print("WBR_SYNC_FUNCTION " + _name, flush=True)
+            print(inspect.getsource(_function), flush=True)
     print("WBR_SYNC_ALGORITHM_SOURCE_END", flush=True)
 except Exception as _source_error:
     print("WBR_SYNC_ALGORITHM_SOURCE_UNAVAILABLE " + str(_source_error)[:200], flush=True)

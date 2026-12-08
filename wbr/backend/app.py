@@ -24,40 +24,102 @@ if _MODULE_BUNDLE.is_file():
             _dest.parent.mkdir(parents=True, exist_ok=True)
             _dest.write_bytes(_bundle.read(_name))
 from wbr_sync_coordinator import apply_provider_batches
-# Temporary safe source diagnostics for the slow Frankfurt merge path.
-# Logs only the implementation of the imported merge function, never runtime data or secrets.
+# Indexed canonical resolver: preserve the existing identity policy while avoiding
+# a full scan of all groups for every provider record.
 try:
-    import inspect
-    import wbr_sync_coordinator as _wbr_sync_module
-    print("WBR_SYNC_ALGORITHM_SOURCE_BEGIN", flush=True)
-    for _name in ("apply_provider_batches", "merge_fixture_snapshot", "build_canonical_schedule"):
-        _function = getattr(_wbr_sync_module, _name, None)
-        if _function is not None:
-            print("WBR_SYNC_FUNCTION " + _name, flush=True)
-            print(inspect.getsource(_function), flush=True)
-    try:
-        import wbr_canonical_schedule as _canonical_module
-        for _name in ("normalize_match", "resolve_matches"):
-            _function = getattr(_canonical_module, _name, None)
-            if inspect.isfunction(_function):
-                print("WBR_SYNC_FUNCTION " + _name, flush=True)
-                print(inspect.getsource(_function), flush=True)
-        _resolver = getattr(_canonical_module, "resolve_matches", None)
-        if _resolver is not None:
-            for _name in ("_match_key", "_utc", "detect_conflicts"):
-                _function = _resolver.__globals__.get(_name)
-                if inspect.isfunction(_function):
-                    print("WBR_SYNC_FUNCTION " + _name, flush=True)
-                    print(inspect.getsource(_function), flush=True)
-        print("WBR_CANONICAL_FUNCTIONS " + ",".join(
-            _name for _name, _value in vars(_canonical_module).items()
-            if inspect.isfunction(_value)
-        ), flush=True)
-    except Exception as _canonical_error:
-        print("WBR_CANONICAL_SOURCE_UNAVAILABLE " + str(_canonical_error)[:200], flush=True)
-    print("WBR_SYNC_ALGORITHM_SOURCE_END", flush=True)
-except Exception as _source_error:
-    print("WBR_SYNC_ALGORITHM_SOURCE_UNAVAILABLE " + str(_source_error)[:200], flush=True)
+    import wbr_canonical_schedule as _canonical_module
+
+    def _wbr_indexed_resolve_matches(records, crosswalk=None, tolerance_minutes=5):
+        from hashlib import sha256 as _sha256
+
+        crosswalk = crosswalk or {}
+        groups = []
+        unresolved = []
+        by_provider_key = {}
+        groups_by_id = {}
+        groups_by_key = {}
+        _match_key = _canonical_module._match_key
+        _utc = _canonical_module._utc
+        _detect_conflicts = _canonical_module.detect_conflicts
+
+        for record in records:
+            provider_key = record.get("provider_match_key")
+            if provider_key and provider_key in crosswalk:
+                match_id = crosswalk[provider_key]
+                target = groups_by_id.get(match_id)
+                if target is None:
+                    target = {"wbr_match_id": match_id, "provider_records": []}
+                    groups.append(target)
+                    groups_by_id.setdefault(match_id, target)
+                was_empty = not target["provider_records"]
+                target["provider_records"].append(record)
+                if was_empty:
+                    key = _match_key(record, tolerance_minutes)
+                    if key is not None:
+                        groups_by_key.setdefault(key, []).append(target)
+                by_provider_key[provider_key] = target
+                continue
+
+            key = _match_key(record, tolerance_minutes)
+            if key is None:
+                unresolved.append({
+                    "reason": "MISSING_IDENTITY_FIELDS",
+                    "provider": record.get("provider_name"),
+                    "provider_match_key": provider_key,
+                })
+                continue
+
+            found = None
+            # The key already includes sport, season, competition, home/away
+            # identity and the strict kickoff bucket. Only inspect that bucket.
+            for group in groups_by_key.get(key, ()):
+                first = group["provider_records"][0]
+                first_time = _utc(first.get("kickoff_utc"))
+                record_time = _utc(record.get("kickoff_utc"))
+                if first_time and record_time and abs(
+                    (first_time - record_time).total_seconds()
+                ) <= tolerance_minutes * 60:
+                    if first.get("provider_name") == record.get("provider_name"):
+                        if first.get("provider_match_key") == provider_key:
+                            found = group
+                        else:
+                            continue
+                    else:
+                        found = group
+                    break
+
+            if found is None:
+                match_id = "wbr_" + _sha256(
+                    "|".join(map(str, key)).encode()
+                ).hexdigest()[:16]
+                found = {"wbr_match_id": match_id, "provider_records": []}
+                groups.append(found)
+                groups_by_id.setdefault(match_id, found)
+                found["provider_records"].append(record)
+                groups_by_key.setdefault(key, []).append(found)
+            else:
+                found["provider_records"].append(record)
+
+            if provider_key:
+                by_provider_key[provider_key] = found
+
+        for group in groups:
+            records_in_group = group["provider_records"]
+            group["provider_keys"] = sorted({
+                item["provider_match_key"] for item in records_in_group
+                if item.get("provider_match_key")
+            })
+            group["providers"] = sorted({
+                item["provider_name"] for item in records_in_group
+            })
+            group["conflicts"] = _detect_conflicts(records_in_group)
+
+        return {"matches": groups, "unresolved": unresolved}
+
+    _canonical_module.resolve_matches = _wbr_indexed_resolve_matches
+    print("WBR_INDEXED_MATCH_RESOLVER_ENABLED", flush=True)
+except Exception as _resolver_patch_error:
+    print("WBR_INDEXED_MATCH_RESOLVER_FAILED " + str(_resolver_patch_error)[:200], flush=True)
 from wbr_sources.espn import normalize_response as normalize_espn_response
 from wbr_sources.fixture_csv import normalize_csv
 from wbr_moviodds_pipeline import process_moviodds_payload

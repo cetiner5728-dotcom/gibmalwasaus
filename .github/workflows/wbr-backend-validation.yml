@@ -50,3 +50,51 @@ jobs:
           assert "BrokenPipeError" in source
           print("WBR async sync contract and provider pipeline checks passed.")
           PY
+
+      - name: Test Supabase versioned chunk persistence
+        run: |
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          from urllib.parse import parse_qs
+
+          spec = importlib.util.spec_from_file_location("wbr_app", "wbr/backend/app.py")
+          app = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(app)
+
+          calls = []
+          app.supabase_enabled = lambda: True
+          def fake_supabase(method, query="", payload=None, prefer=None):
+              calls.append((method, query, payload))
+              return None
+          app.supabase_request = fake_supabase
+
+          original = [{"id": i} for i in range(121)]
+          app.write_json("matches.json", original)
+          writes = [item for item in calls if item[0] == "POST"]
+          assert len(writes) == 4, f"Expected 3 chunk writes + manifest, got {len(writes)}"
+          assert all(len(item[2]) == 1 for item in writes), "Chunk writes must be bounded to one row per request"
+          manifest = writes[-1][2][0]["payload"]
+          assert manifest["__wbr_chunked__"] is True
+          assert manifest["chunks"] == 3
+          assert manifest["total_items"] == 121
+          assert all("chunk_prefix" in manifest for _ in [0])
+
+          prefix = manifest["chunk_prefix"]
+          rows = [
+              {"id": prefix + "00000", "payload": original[:50]},
+              {"id": prefix + "00001", "payload": original[50:100]},
+              {"id": prefix + "00002", "payload": original[100:]},
+          ]
+          def fake_read(method, query="", payload=None, prefer=None):
+              params = parse_qs(query)
+              if params.get("id") == ["eq.matches.json"]:
+                  return [{"id":"matches.json","payload":manifest}]
+              if params.get("id", [""])[0].startswith("like."):
+                  return rows
+              raise AssertionError("Unexpected Supabase read query: " + query)
+          app.supabase_request = fake_read
+          restored = app.read_json("matches.json", [])
+          assert restored == original, "Chunked dataset round-trip failed"
+          print("Supabase versioned chunk write/read round-trip passed.")
+          PY

@@ -31,6 +31,7 @@ from wbr_odds_radar import build_odds_radar
 DATA = Path(os.environ.get("WBR_DATA_DIR", "data"))
 SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "") or os.environ.get("SPORTAPI_KEY", "")
 API_FOOTBALL_KEY = os.environ.get("APIFOOTBALL_API_KEY", "") or os.environ.get("API_FOOTBALL_KEY", "") or os.environ.get("APISPORTS_KEY", "")
+FOOTBALL_DATA_KEY = os.environ.get("FOOTBALL_DATA_ORG_API_KEY", "") or os.environ.get("FOOTBALL_DATA_API_KEY", "") or os.environ.get("FOOTBALL_DATA_TOKEN", "")
 MOVIODDS_KEY = os.environ.get("MOVIODDS_API_KEY", "")
 PUNTERSEDGE_KEY = os.environ.get("PUNTERSEDGE_API_KEY", "")
 SYNC_TOKEN = os.environ.get("WBR_SYNC_TOKEN", "")
@@ -174,6 +175,45 @@ def fetch_api_football_live():
         return None, {"provider":"API-Football","status":"HTTP_ERROR","http_status":exc.code}
     except Exception as exc:
         return None, {"provider":"API-Football","status":"ERROR","message":str(exc)[:240]}
+
+
+
+def fetch_football_data_org(target_date):
+    """Fetch one date-scoped football-data.org v4 fixture request."""
+    if not FOOTBALL_DATA_KEY:
+        return None, {"provider":"football-data.org","status":"MISSING_SERVER_SECRET"}
+    try:
+        payload, headers = fetch_json(
+            "https://api.football-data.org/v4/matches?" + urlencode({"dateFrom":target_date,"dateTo":target_date}),
+            {"X-Auth-Token":FOOTBALL_DATA_KEY,"Accept":"application/json","User-Agent":"WorldBettingRadar/1.0"})
+        items = payload.get("matches", []) if isinstance(payload,dict) else []
+        rows = []
+        for item in items if isinstance(items,list) else []:
+            if not isinstance(item,dict): continue
+            home=item.get("homeTeam") or {}; away=item.get("awayTeam") or {}
+            competition=item.get("competition") or {}; score=item.get("score") or {}
+            full=score.get("fullTime") or {}; half=score.get("halfTime") or {}
+            mid=item.get("id"); kickoff=item.get("utcDate")
+            if mid is None or not home.get("name") or not away.get("name") or not kickoff: continue
+            rows.append({"provider":"football-data.org","source":"football-data.org",
+                "sport":"football","source_match_id":str(mid),"provider_match_id":str(mid),
+                "provider_match_key":"football-data.org:"+str(mid),"kickoff_utc":str(kickoff),
+                "home_team_original":str(home["name"]),"away_team_original":str(away["name"]),
+                "home_team_id":home.get("id"),"away_team_id":away.get("id"),
+                "competition_name":competition.get("name"),"competition_id":competition.get("id"),
+                "status":item.get("status"),"home_score":full.get("home"),"away_score":full.get("away"),
+                "home_ht_score":half.get("home"),"away_ht_score":half.get("away"),
+                "matchday":item.get("matchday"),"stage":item.get("stage"),
+                "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
+        return {"provider":"football-data.org","matches":rows}, {
+            "provider":"football-data.org","status":"OK" if rows else "EMPTY",
+            "fixtures":len(rows),"http_status":200,
+            "requests_available":headers.get("X-RequestsAvailable"),
+            "note":"Date-scoped subscribed-competition coverage; not a worldwide fixture catalogue."}
+    except urllib.error.HTTPError as exc:
+        return None, {"provider":"football-data.org","status":"HTTP_ERROR","http_status":exc.code}
+    except Exception as exc:
+        return None, {"provider":"football-data.org","status":"ERROR","message":str(exc)[:240]}
 
 
 def fetch_espn_day(target_date):
@@ -477,6 +517,11 @@ class Handler(BaseHTTPRequestHandler):
                     result["providers"].append({"provider":"SportAPI.ai","status":"OK","fixtures":len(normalized),"rate_limit_remaining":headers.get("X-RateLimit-Remaining")})
                 except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
                 except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
+        if body.get("football_data_org", True):
+            fd_batch, fd_report = fetch_football_data_org(target_date)
+            if fd_batch is not None:
+                batches.append(fd_batch)
+            result["providers"].append(fd_report)
         if body.get("api_football", True):
             api_fb_batch, api_fb_report = fetch_api_football_live()
             if api_fb_batch is not None:

@@ -175,6 +175,45 @@ def fetch_legacy_keyless_providers(target_date):
                     if isinstance(value.get(nested), list): return value[nested]
         return []
 
+    # TheSportsDB public test key 123: low-volume supplementary football fixtures.
+    try:
+        query = urlencode({"d": target_date, "s": "Soccer"})
+        payload, _ = fetch_json("https://www.thesportsdb.com/api/v1/json/123/eventsday.php?" + query,
+            {"Accept":"application/json","User-Agent":"WorldBettingRadar/1.0"})
+        events = payload.get("events") or [] if isinstance(payload, dict) else []
+        normalized, rejected = [], 0
+        for event in events if isinstance(events, list) else []:
+            if not isinstance(event, dict):
+                rejected += 1
+                continue
+            kickoff = event.get("strTimestamp")
+            if not kickoff and event.get("dateEvent"):
+                kickoff = event["dateEvent"] + ("T" + event["strTime"] + "Z" if event.get("strTime") else "T12:00:00Z")
+            home, away, native_id = event.get("strHomeTeam"), event.get("strAwayTeam"), event.get("idEvent")
+            if not kickoff or not home or not away or not native_id:
+                rejected += 1
+                continue
+            normalized.append({
+                "provider":"TheSportsDB","source":"TheSportsDB","sport":"football",
+                "source_match_id":str(native_id),"provider_match_id":str(native_id),
+                "provider_match_key":"TheSportsDB:"+str(native_id),"kickoff_utc":str(kickoff),
+                "home_team_original":str(home),"away_team_original":str(away),
+                "competition_name":event.get("strLeague"),"status":event.get("strStatus"),
+                "home_score":event.get("intHomeScore"),"away_score":event.get("intAwayScore"),
+                "home_team_badge":event.get("strHomeTeamBadge"),"away_team_badge":event.get("strAwayTeamBadge"),
+                "league_badge":event.get("strLeagueBadge"),"raw_provider_fields":event,
+                "retrieved_at_utc":datetime.now(timezone.utc).isoformat()
+            })
+        batches.append({"provider":"TheSportsDB","matches":normalized})
+        reports.append({"provider":"TheSportsDB","status":"OK" if normalized else "EMPTY",
+            "fixtures":len(normalized),"received":len(events) if isinstance(events,list) else 0,
+            "rejected":rejected,"query_date":target_date,
+            "note":"Public v1 test key 123; low-volume supplementary fixtures/artwork only, not live odds or xG."})
+    except urllib.error.HTTPError as exc:
+        reports.append({"provider":"TheSportsDB","status":"HTTP_ERROR","http_status":exc.code})
+    except Exception as exc:
+        reports.append({"provider":"TheSportsDB","status":"ERROR","message":str(exc)[:200]})
+
     for sport in ("football", "basketball", "cricket", "tennis"):
         provider = "SportScore:" + sport
         try:

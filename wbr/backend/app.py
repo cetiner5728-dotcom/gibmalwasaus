@@ -28,6 +28,7 @@ from wbr_sources.fixture_csv import normalize_csv
 from wbr_moviodds_pipeline import process_moviodds_payload
 from wbr_odds_radar import build_odds_radar
 from wbr_keyless_intelligence import fetch_sleeper, fetch_opendota, fetch_stadium_weather, fetch_transfermarkt_news
+from wbr_openfootball import fetch_openfootball_day
 
 DATA = Path(os.environ.get("WBR_DATA_DIR", "data"))
 SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "") or os.environ.get("SPORTAPI_KEY", "")
@@ -583,6 +584,16 @@ def provider_status():
             "enabled": bool(p.get("enabled", False)),
             "notes": p.get("notes")
         })
+    if not any(item.get("provider") == "OpenFootball" for item in items):
+        items.append({
+            "provider": "OpenFootball",
+            "configured": None,
+            "scope": "football_fixtures_results",
+            "integration_status": "adapter_added_runtime_smoke_test_pending",
+            "status": "CODE_ADDED_KEYLESS_RUNTIME_TEST_PENDING",
+            "enabled": True,
+            "notes": "Public-domain current-season fixture/results JSON; no API key; not a live-score or odds feed. Local kickoff times are converted only when an explicit UTC offset or configured league timezone is available."
+        })
     return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem","note":"Provider registration does not imply a working API adapter."}
 
 class Handler(BaseHTTPRequestHandler):
@@ -787,6 +798,43 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("openligadb", True):
                 batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("OpenLigaDB:")])
                 result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("OpenLigaDB:")])
+        if body.get("openfootball", True):
+            try:
+                season = str(os.environ.get("OPENFOOTBALL_SEASON", "2026-27")).strip()
+                league_codes = [x.strip() for x in os.environ.get(
+                    "OPENFOOTBALL_LEAGUES", "en.1,en.2,de.1,es.1,fr.1,it.1,nl.1,pt.1"
+                ).split(",") if x.strip()]
+                cache_key = target_date + "|" + season + "|" + ",".join(league_codes)
+                cached = read_json("openfootball_cache.json", None)
+                cache_hit = False
+                if isinstance(cached, dict) and cached.get("cache_key") == cache_key:
+                    try:
+                        cached_at = datetime.fromisoformat(str(cached.get("fetched_at_utc", "")).replace("Z", "+00:00"))
+                        cache_hit = (datetime.now(timezone.utc) - cached_at).total_seconds() < 21600
+                    except (TypeError, ValueError):
+                        cache_hit = False
+                if cache_hit:
+                    openfootball_batches = cached.get("batches", [])
+                    openfootball_reports = [dict(item, cache_hit=True) for item in cached.get("reports", [])]
+                else:
+                    openfootball_batches, openfootball_reports = fetch_openfootball_day(
+                        target_date, season=season, league_codes=league_codes
+                    )
+                    if any(item.get("status") in ("OK", "EMPTY") for item in openfootball_reports):
+                        write_json("openfootball_cache.json", {
+                            "cache_key": cache_key,
+                            "fetched_at_utc": stamp,
+                            "batches": openfootball_batches,
+                            "reports": openfootball_reports,
+                        })
+                batches.extend(openfootball_batches)
+                result["providers"].extend(openfootball_reports)
+            except Exception as exc:
+                result["providers"].append({
+                    "provider": "OpenFootball",
+                    "status": "ERROR",
+                    "message": str(exc)[:220],
+                })
         if body.get("puntersedge", True):
             if not PUNTERSEDGE_KEY:
                 result["providers"].append({"provider":"PuntersEdge","status":"MISSING_SERVER_SECRET"})

@@ -791,30 +791,24 @@ def write_json(name, value):
             chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
             chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
             indexed_chunks = list(enumerate(chunks))
-            write_batches = [
-                indexed_chunks[i:i + 5]
-                for i in range(0, len(indexed_chunks), 5)
-            ]
 
-            def write_chunk_batch(batch):
-                records = [
-                    {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
-                    for index, chunk in batch
-                ]
+            def write_chunk_batch(entry):
+                index, chunk = entry
+                record = {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
                 supabase_request(
-                    "POST", payload=records,
+                    "POST", payload=[record],
                     prefer="resolution=merge-duplicates,return=minimal",
                 )
 
-            # Batch five immutable chunks per request and run a bounded number
-            # of requests in parallel. The manifest is still committed last,
-            # so readers see the previous complete dataset until every batch succeeds.
-            if write_batches:
+            # One immutable chunk row per request keeps each PostgREST write
+            # bounded. A small worker pool preserves throughput without sending
+            # oversized multi-row payloads; the manifest is still committed last.
+            if indexed_chunks:
                 with ThreadPoolExecutor(
-                    max_workers=min(4, len(write_batches)),
+                    max_workers=min(4, len(indexed_chunks)),
                     thread_name_prefix="wbr-supabase-batch",
                 ) as pool:
-                    list(pool.map(write_chunk_batch, write_batches))
+                    list(pool.map(write_chunk_batch, indexed_chunks))
 
             root = {
                 "__wbr_chunked__": True,

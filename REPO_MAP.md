@@ -811,14 +811,17 @@ chunk_size = 50
 chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
 chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
 indexed_chunks = list(enumerate(chunks))
+# Send a few chunk rows per PostgREST request. The old implementation
+# issued one HTTP request per 50 matches (160+ sequentially queued
+# requests for two 4k-match resources). Batches stay deliberately
+# small, while immutable chunk IDs and manifest-last publication
+# preserve the all-or-nothing reader contract.
+rows_per_request = 4
+request_batches = [
 ⋮----
-def write_chunk_batch(entry)
+def write_chunk_batch(entries)
 ⋮----
-record = {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
-⋮----
-# One immutable chunk row per request keeps each PostgREST write
-# bounded. A small worker pool preserves throughput without sending
-# oversized multi-row payloads; the manifest is still committed last.
+records = [
 ⋮----
 root = {
 # Manifest-last commit point: readers see old or new complete version.

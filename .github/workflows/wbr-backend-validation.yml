@@ -1,0 +1,52 @@
+name: WBR backend sync validation
+
+on:
+  pull_request:
+    branches:
+      - wbr-deploy
+    paths:
+      - "wbr/backend/**"
+      - ".github/workflows/wbr-backend-validation.yml"
+  workflow_dispatch:
+
+jobs:
+  validate-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile backend
+        run: python -m py_compile wbr/backend/app.py
+      - name: Verify background sync contract and provider pipeline
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+
+          path = Path("wbr/backend/app.py")
+          source = path.read_text(encoding="utf-8")
+          tree = ast.parse(source)
+
+          functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+          required = {"perform_sync", "execute_sync_job", "fetch_api_football_live"}
+          missing = required - set(functions)
+          assert not missing, f"Missing sync functions: {sorted(missing)}"
+          assert [arg.arg for arg in functions["fetch_api_football_live"].args.args] == ["target_date"]
+
+          for provider_path in (
+              "fetch_open_matchday", "fetch_api_ninjas_football",
+              "fetch_football_data_org", "fetch_api_football_live",
+              "fetch_espn_day", "fetch_legacy_keyless_providers",
+              "persist_fixture_batches", "process_moviodds_payload",
+              "build_odds_radar",
+          ):
+              assert provider_path in source, f"Existing provider pipeline missing: {provider_path}"
+
+          assert '"/api/v1/sync/jobs/' in source
+          assert '"status":"QUEUED"' in source
+          assert "threading.Thread" in source
+          assert "BrokenPipeError" in source
+          print("WBR async sync contract and provider pipeline checks passed.")
+          PY

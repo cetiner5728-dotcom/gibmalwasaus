@@ -103,7 +103,7 @@ def fetch_legacy_keyless_providers(target_date):
                         "home_score":item.get("home_score"),"away_score":item.get("away_score"),
                         "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
             batches.append({"provider":"SportScore:"+sport,"matches":rows})
-            reports.append({"provider":"SportScore:"+sport,"status":"OK" if rows else "EMPTY","fixtures":len(rows),"rejected":rejected})
+            reports.append({"provider":"SportScore:"+sport,"status":"OK" if rows else "EMPTY","fixtures":len(rows),"rejected":rejected,"query_date":target_date,"note":"No normalizable fixtures returned by either public endpoint."})
         except urllib.error.HTTPError as exc:
             reports.append({"provider":"SportScore:"+sport,"status":"HTTP_ERROR","http_status":exc.code})
         except Exception as exc:
@@ -150,7 +150,7 @@ def fetch_api_football_live():
         return None, {"provider":"API-Football","status":"MISSING_SERVER_SECRET"}
     try:
         payload, headers = fetch_json(
-            "https://v3.football.api-sports.io/fixtures?live=all",
+            "https://v3.football.api-sports.io/fixtures?" + urlencode({"date": target_date}),
             {"x-apisports-key":API_FOOTBALL_KEY,"x-rapidapi-key":API_FOOTBALL_KEY,
              "Accept":"application/json","User-Agent":"WBR-ApiFootball-Adapter/1.0"})
         items = payload.get("response", []) if isinstance(payload,dict) else []
@@ -171,7 +171,7 @@ def fetch_api_football_live():
                 "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
         return {"provider":"API-Football","matches":rows}, {
             "provider":"API-Football","status":"OK" if rows else "EMPTY",
-            "fixtures":len(rows),"http_status":200}
+            "fixtures":len(rows),"http_status":200,"query_date":target_date,"scope":"all fixtures scheduled on date"}
     except urllib.error.HTTPError as exc:
         return None, {"provider":"API-Football","status":"HTTP_ERROR","http_status":exc.code}
     except Exception as exc:
@@ -266,7 +266,7 @@ def fetch_espn_day(target_date):
             payload, headers=fetch_json(url, {"Accept":"application/json", "User-Agent":"WBR/1.0"})
             normalized=normalize_espn_response(payload)
             batches.append({"provider":f"ESPN:{league}","matches":normalized["matches"]})
-            reports.append({"provider":f"ESPN:{league}","status":"OK","fixtures":normalized["count"],"rejected":len(normalized["rejected"])})
+            reports.append({"provider":f"ESPN:{league}","status":"OK" if normalized["count"] else "EMPTY","fixtures":normalized["count"],"rejected":len(normalized["rejected"]),"query_date":target_date})
         except urllib.error.HTTPError as e:
             reports.append({"provider":f"ESPN:{league}","status":"HTTP_ERROR","http_status":e.code})
         except Exception as e:

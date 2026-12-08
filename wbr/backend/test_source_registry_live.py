@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 import sys
+import tempfile
 sys.path.insert(0, str(Path("wbr/backend").resolve()))
 
 spec = importlib.util.spec_from_file_location("wbr_app", "wbr/backend/app.py")
@@ -39,3 +40,19 @@ assert batch["matches"][0].get("is_live") is True, "Live endpoint marker was not
 assert report["live_fixtures"] == 1
 assert report["scheduled_fixtures"] == 1
 print("WBR source registry and API-Football live/schedule tests passed.")
+
+# A normal live sync must not perform the slow historical Open-Matchday CSV import.
+with tempfile.TemporaryDirectory() as tmp:
+    app.DATA = Path(tmp)
+    app.SUPABASE_URL = ""
+    app.SUPABASE_SERVICE_ROLE_KEY = ""
+    app.fetch_open_matchday = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("Historical Open-Matchday import must be opt-in")
+    )
+    empty_sync = app.perform_sync({
+        "sportapi":False, "api_ninjas":False, "football_data_org":False,
+        "api_football":False, "espn":False, "sportscore":False,
+        "openligadb":False, "puntersedge":False, "moviodds":False
+    })
+    assert not any(p.get("provider") == "Open-Matchday" for p in empty_sync["providers"])
+print("WBR live sync skips historical Open-Matchday import by default.")

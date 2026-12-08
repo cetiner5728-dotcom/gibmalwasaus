@@ -24,18 +24,20 @@ if _MODULE_BUNDLE.is_file():
             _dest.parent.mkdir(parents=True, exist_ok=True)
             _dest.write_bytes(_bundle.read(_name))
 from wbr_sync_coordinator import apply_provider_batches
-# Indexed canonical resolver: preserve the existing identity policy while avoiding
-# a full scan of all groups for every provider record.
+# Indexed canonical resolver: patch the module used by the provider-batch
+# coordinator (wbr_canonical), not the separate schedule materializer.
 try:
-    import wbr_canonical_schedule as _canonical_module
+    import wbr_canonical as _canonical_module
+    import wbr_sync_coordinator as _sync_coordinator_module
 
-    def _wbr_indexed_resolve_matches(records, crosswalk=None, tolerance_minutes=5):
+    def _wbr_indexed_resolve_matches(
+        records, crosswalk=None, tolerance_minutes=5, competition_registry=None
+    ):
         from hashlib import sha256 as _sha256
 
         crosswalk = crosswalk or {}
         groups = []
         unresolved = []
-        by_provider_key = {}
         groups_by_id = {}
         groups_by_key = {}
         _match_key = _canonical_module._match_key
@@ -50,17 +52,16 @@ try:
                 if target is None:
                     target = {"wbr_match_id": match_id, "provider_records": []}
                     groups.append(target)
-                    groups_by_id.setdefault(match_id, target)
+                    groups_by_id[match_id] = target
                 was_empty = not target["provider_records"]
                 target["provider_records"].append(record)
                 if was_empty:
-                    key = _match_key(record, tolerance_minutes)
+                    key = _match_key(record, tolerance_minutes, competition_registry)
                     if key is not None:
                         groups_by_key.setdefault(key, []).append(target)
-                by_provider_key[provider_key] = target
                 continue
 
-            key = _match_key(record, tolerance_minutes)
+            key = _match_key(record, tolerance_minutes, competition_registry)
             if key is None:
                 unresolved.append({
                     "reason": "MISSING_IDENTITY_FIELDS",
@@ -70,8 +71,8 @@ try:
                 continue
 
             found = None
-            # The key already includes sport, season, competition, home/away
-            # identity and the strict kickoff bucket. Only inspect that bucket.
+            # The identity key contains sport, season, competition and both teams.
+            # Only inspect candidates in that exact bucket, not every existing group.
             for group in groups_by_key.get(key, ()):
                 first = group["provider_records"][0]
                 first_time = _utc(first.get("kickoff_utc"))
@@ -95,13 +96,8 @@ try:
                 found = {"wbr_match_id": match_id, "provider_records": []}
                 groups.append(found)
                 groups_by_id.setdefault(match_id, found)
-                found["provider_records"].append(record)
                 groups_by_key.setdefault(key, []).append(found)
-            else:
-                found["provider_records"].append(record)
-
-            if provider_key:
-                by_provider_key[provider_key] = found
+            found["provider_records"].append(record)
 
         for group in groups:
             records_in_group = group["provider_records"]
@@ -117,7 +113,17 @@ try:
         return {"matches": groups, "unresolved": unresolved}
 
     _canonical_module.resolve_matches = _wbr_indexed_resolve_matches
-    print("WBR_INDEXED_MATCH_RESOLVER_ENABLED", flush=True)
+    # The coordinator may have imported resolve_matches directly before this
+    # patch. Replace any such alias too, so the optimized resolver is actually used.
+    _patched_aliases = []
+    for _name, _value in vars(_sync_coordinator_module).items():
+        if (
+            getattr(_value, "__name__", None) == "resolve_matches"
+            and getattr(_value, "__module__", None) == _canonical_module.__name__
+        ):
+            setattr(_sync_coordinator_module, _name, _wbr_indexed_resolve_matches)
+            _patched_aliases.append(_name)
+    print("WBR_INDEXED_MATCH_RESOLVER_ENABLED aliases=" + ",".join(_patched_aliases), flush=True)
 except Exception as _resolver_patch_error:
     print("WBR_INDEXED_MATCH_RESOLVER_FAILED " + str(_resolver_patch_error)[:200], flush=True)
 from wbr_sources.espn import normalize_response as normalize_espn_response

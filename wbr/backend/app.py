@@ -386,7 +386,17 @@ def fetch_api_ninjas_football(target_date):
     """Fetch date-scoped soccer fixtures from documented API Ninjas league endpoints."""
     if not API_NINJAS_KEY:
         return [], {"provider":"API Ninjas","status":"MISSING_SERVER_SECRET"}
-    leagues = ("bundesliga", "austrianbundesliga", "epl", "laliga", "seriea", "ligue1", "ucl")
+    # Asian competitions are included alongside the existing core leagues.
+    # These are documented API Ninjas competition identifiers; a server-side API
+    # key is still required. Override the list to control request volume/quota.
+    default_leagues = (
+        "bundesliga", "austrianbundesliga", "epl", "laliga", "seriea", "ligue1", "ucl",
+        "j1league", "csl", "saudiproleague", "isl", "aleague", "acl",
+    )
+    configured_leagues = os.environ.get("WBR_API_NINJAS_LEAGUES", "").strip()
+    leagues = tuple(
+        item.strip() for item in configured_leagues.split(",") if item.strip()
+    ) if configured_leagues else default_leagues
     batches, league_reports = [], []
     total = 0
     for league in leagues:

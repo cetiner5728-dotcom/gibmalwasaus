@@ -42,6 +42,13 @@ try:
             if inspect.isfunction(_function):
                 print("WBR_SYNC_FUNCTION " + _name, flush=True)
                 print(inspect.getsource(_function), flush=True)
+        _resolver = getattr(_canonical_module, "resolve_matches", None)
+        if _resolver is not None:
+            for _name in ("_match_key", "_utc", "detect_conflicts"):
+                _function = _resolver.__globals__.get(_name)
+                if inspect.isfunction(_function):
+                    print("WBR_SYNC_FUNCTION " + _name, flush=True)
+                    print(inspect.getsource(_function), flush=True)
         print("WBR_CANONICAL_FUNCTIONS " + ",".join(
             _name for _name, _value in vars(_canonical_module).items()
             if inspect.isfunction(_value)

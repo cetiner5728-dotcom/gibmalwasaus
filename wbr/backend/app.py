@@ -787,7 +787,7 @@ def write_json(name, value):
         if isinstance(value, list):
             # Immutable versioned chunks; commit by switching the manifest last.
             # This keeps the previous complete dataset readable if any chunk fails.
-            chunk_size = 100
+            chunk_size = 50
             chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
             chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
             indexed_chunks = list(enumerate(chunks))

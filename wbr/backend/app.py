@@ -141,12 +141,27 @@ SYNC_JOBS = {}
 SYNC_JOBS_LOCK = threading.RLock()
 ACTIVE_SYNC_JOB_ID = None
 MAX_SYNC_JOBS = 100
+CANONICAL_MATCHES_CACHE = None
+CANONICAL_MATCHES_CACHE_AT = 0.0
+
+def get_canonical_matches_cached():
+    global CANONICAL_MATCHES_CACHE, CANONICAL_MATCHES_CACHE_AT
+    now = time.monotonic()
+    if CANONICAL_MATCHES_CACHE is not None and now - CANONICAL_MATCHES_CACHE_AT < 30:
+        return CANONICAL_MATCHES_CACHE
+    records = read_json("canonical_matches.json", [])
+    if not isinstance(records, list):
+        raise RuntimeError("canonical_matches.json is not an array")
+    CANONICAL_MATCHES_CACHE = records
+    CANONICAL_MATCHES_CACHE_AT = now
+    return records
 
 def rebuild_canonical(matches):
     from wbr_canonical_schedule import build_canonical_schedule
     return build_canonical_schedule(matches)
 
 def persist_fixture_batches(batches, stamp):
+    global CANONICAL_MATCHES_CACHE, CANONICAL_MATCHES_CACHE_AT
     started = time.monotonic()
     stage = "read_existing_matches"
     try:
@@ -175,6 +190,8 @@ def persist_fixture_batches(batches, stamp):
             print(json.dumps({"event":"wbr_fixture_merge_stage_done","stage":stage,
                 "records":count,"duration_ms":round((time.monotonic()-started)*1000)}, ensure_ascii=False), flush=True)
 
+        CANONICAL_MATCHES_CACHE = canonical_matches
+        CANONICAL_MATCHES_CACHE_AT = time.monotonic()
         return applied
     except Exception as exc:
         print(json.dumps({"event":"wbr_fixture_merge_stage_failed","stage":stage,
@@ -1082,6 +1099,31 @@ class Handler(BaseHTTPRequestHandler):
                 })
             except Exception as e:
                 return self._send(500, {"error":"pagination_failed","resource":resource,"message":str(e)[:250]})
+
+        if path == "/api/v1/matches/canonical/by-date":
+            try:
+                target_date = (params.get("date") or [""])[0]
+                date.fromisoformat(target_date)
+                sport = (params.get("sport") or ["all"])[0].strip().casefold()
+                status = (params.get("status") or ["all"])[0].strip().casefold()
+                records = get_canonical_matches_cached()
+                items = [
+                    row for row in records
+                    if isinstance(row, dict)
+                    and str(row.get("kickoff_utc") or "")[:10] == target_date
+                    and (sport == "all" or str(row.get("sport") or "").casefold() == sport)
+                    and (status == "all" or str(row.get("status") or "").casefold() == status)
+                ]
+                return self._send(200, {
+                    "resource": "canonicalMatchesByDate",
+                    "date": target_date,
+                    "items": items,
+                    "total": len(items),
+                })
+            except ValueError:
+                return self._send(400, {"error":"invalid_date","expected":"YYYY-MM-DD"})
+            except Exception as e:
+                return self._send(500, {"error":"canonical_date_query_failed","message":str(e)[:250]})
 
         if path in ("/api/v1/intelligence/sleeper", "/api/v1/intelligence/opendota"):
             filename = "sleeper_intelligence.json" if path.endswith("sleeper") else "opendota_intelligence.json"

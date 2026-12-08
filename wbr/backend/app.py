@@ -679,7 +679,8 @@ def perform_sync(body):
             except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
             except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
     # Open-Matchday is a supplemental historical/daily dataset, never a core live feed.
-    if body.get("open_matchday", True):
+    # Historical CSV imports are deliberately opt-in; never block live fixture sync.
+    if body.get("open_matchday", False):
         om_season = str(body.get("open_matchday_season") or os.environ.get("OPEN_MATCHDAY_SEASON", "2627"))
         try:
             om_offset = int(body.get("open_matchday_offset", 0))

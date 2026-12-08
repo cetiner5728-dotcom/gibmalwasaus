@@ -797,24 +797,33 @@ def write_json(name, value):
             chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
             chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
             indexed_chunks = list(enumerate(chunks))
+            # Send a few chunk rows per PostgREST request. The old implementation
+            # issued one HTTP request per 50 matches (160+ sequentially queued
+            # requests for two 4k-match resources). Batches stay deliberately
+            # small, while immutable chunk IDs and manifest-last publication
+            # preserve the all-or-nothing reader contract.
+            rows_per_request = 4
+            request_batches = [
+                indexed_chunks[i:i + rows_per_request]
+                for i in range(0, len(indexed_chunks), rows_per_request)
+            ]
 
-            def write_chunk_batch(entry):
-                index, chunk = entry
-                record = {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
+            def write_chunk_batch(entries):
+                records = [
+                    {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
+                    for index, chunk in entries
+                ]
                 supabase_request(
-                    "POST", payload=[record],
+                    "POST", payload=records,
                     prefer="resolution=merge-duplicates,return=minimal",
                 )
 
-            # One immutable chunk row per request keeps each PostgREST write
-            # bounded. A small worker pool preserves throughput without sending
-            # oversized multi-row payloads; the manifest is still committed last.
-            if indexed_chunks:
+            if request_batches:
                 with ThreadPoolExecutor(
-                    max_workers=min(4, len(indexed_chunks)),
+                    max_workers=min(4, len(request_batches)),
                     thread_name_prefix="wbr-supabase-batch",
                 ) as pool:
-                    list(pool.map(write_chunk_batch, indexed_chunks))
+                    list(pool.map(write_chunk_batch, request_batches))
 
             root = {
                 "__wbr_chunked__": True,

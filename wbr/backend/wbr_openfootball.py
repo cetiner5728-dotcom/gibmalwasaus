@@ -170,7 +170,7 @@ def fetch_openfootball_day(target_date, season="2026-27", league_codes=None):
                 "rejected": rejected,
                 "query_date": str(target_date),
                 "season": season,
-                "note": "Public-domain, daily-updated fixture/results dataset; not a live-score or odds feed.",
+                "note": "Public-domain season fixture/results dataset; repository snapshots may refresh daily, but upstream freshness is not guaranteed. Not a live-score or odds feed.",
             })
         except urllib.error.HTTPError as exc:
             reports.append({"provider": "OpenFootball", "league": code, "status": "HTTP_ERROR", "http_status": exc.code})

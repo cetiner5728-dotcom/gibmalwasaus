@@ -98,3 +98,6 @@ jobs:
           assert restored == original, "Chunked dataset round-trip failed"
           print("Supabase versioned chunk write/read round-trip passed.")
           PY
+
+      - name: Test provider registry and live fixtures
+        run: python wbr/backend/test_source_registry_live.py

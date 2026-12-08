@@ -1,0 +1,32 @@
+name: WBR Frankfurt backend tests
+
+on:
+  pull_request:
+    branches: [wbr-deploy]
+    paths:
+      - "wbr/backend/**"
+      - ".github/workflows/wbr-backend-tests.yml"
+  push:
+    branches: [wbr-deploy]
+    paths:
+      - "wbr/backend/**"
+      - ".github/workflows/wbr-backend-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile Frankfurt backend
+        run: python -m compileall -q wbr/backend
+      - name: Run OpenFootball adapter tests
+        working-directory: wbr/backend
+        run: python -m unittest -v test_openfootball.py

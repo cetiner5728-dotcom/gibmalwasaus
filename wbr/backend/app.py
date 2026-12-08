@@ -663,26 +663,34 @@ def write_json(name, value):
         if isinstance(value, list):
             # Immutable versioned chunks; commit by switching the manifest last.
             # This keeps the previous complete dataset readable if any chunk fails.
-            chunk_size = 50
+            chunk_size = 100
             chunk_prefix = name + "::chunk::" + uuid.uuid4().hex + "::"
             chunks = [value[i:i + chunk_size] for i in range(0, len(value), chunk_size)]
+            indexed_chunks = list(enumerate(chunks))
+            write_batches = [
+                indexed_chunks[i:i + 5]
+                for i in range(0, len(indexed_chunks), 5)
+            ]
 
-            def write_chunk(item):
-                index, chunk = item
-                record = {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
+            def write_chunk_batch(batch):
+                records = [
+                    {"id": chunk_prefix + str(index).zfill(5), "payload": chunk}
+                    for index, chunk in batch
+                ]
                 supabase_request(
-                    "POST", payload=[record],
+                    "POST", payload=records,
                     prefer="resolution=merge-duplicates,return=minimal",
                 )
 
-            # Bounded parallel writes retain the manifest-last atomic commit:
-            # the previous dataset stays visible until every new chunk is stored.
-            if chunks:
+            # Batch five immutable chunks per request and run a bounded number
+            # of requests in parallel. The manifest is still committed last,
+            # so readers see the previous complete dataset until every batch succeeds.
+            if write_batches:
                 with ThreadPoolExecutor(
-                    max_workers=min(4, len(chunks)),
-                    thread_name_prefix="wbr-supabase-chunk",
+                    max_workers=min(4, len(write_batches)),
+                    thread_name_prefix="wbr-supabase-batch",
                 ) as pool:
-                    list(pool.map(write_chunk, enumerate(chunks)))
+                    list(pool.map(write_chunk_batch, write_batches))
 
             root = {
                 "__wbr_chunked__": True,

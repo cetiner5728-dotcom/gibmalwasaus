@@ -313,38 +313,57 @@ def fetch_legacy_keyless_providers(target_date):
 
 
 def fetch_api_football_live(target_date):
-    """Fetch real live football fixtures from API-Sports v3 when a key is configured."""
+    """Fetch both date-scoped fixtures and the dedicated live=all feed."""
     if not API_FOOTBALL_KEY:
         return None, {"provider":"API-Football","status":"MISSING_SERVER_SECRET"}
-    try:
-        payload, headers = fetch_json(
-            "https://v3.football.api-sports.io/fixtures?" + urlencode({"date": target_date}),
-            {"x-apisports-key":API_FOOTBALL_KEY,"x-rapidapi-key":API_FOOTBALL_KEY,
-             "Accept":"application/json","User-Agent":"WBR-ApiFootball-Adapter/1.0"})
-        items = payload.get("response", []) if isinstance(payload,dict) else []
-        rows = []
-        for item in items if isinstance(items,list) else []:
-            if not isinstance(item,dict): continue
-            fixture=item.get("fixture") or {}; teams=item.get("teams") or {}
-            home=teams.get("home") or {}; away=teams.get("away") or {}
-            league=item.get("league") or {}; goals=item.get("goals") or {}
-            fid=fixture.get("id"); kickoff=fixture.get("date")
-            if fid is None or not home.get("name") or not away.get("name") or not kickoff: continue
-            rows.append({"provider":"API-Football","source":"API-Football",
-                "sport":"football","source_match_id":str(fid),"provider_match_id":str(fid),
-                "provider_match_key":"API-Football:"+str(fid),"kickoff_utc":str(kickoff),
-                "home_team_original":str(home["name"]),"away_team_original":str(away["name"]),
-                "competition_name":league.get("name"),"status":(fixture.get("status") or {}).get("short"),
-                "home_score":goals.get("home"),"away_score":goals.get("away"),
-                "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
-        return {"provider":"API-Football","matches":rows}, {
-            "provider":"API-Football","status":"OK" if rows else "EMPTY",
-            "fixtures":len(rows),"http_status":200,"query_date":target_date,"scope":"all fixtures scheduled on date"}
-    except urllib.error.HTTPError as exc:
-        return None, {"provider":"API-Football","status":"HTTP_ERROR","http_status":exc.code}
-    except Exception as exc:
-        return None, {"provider":"API-Football","status":"ERROR","message":str(exc)[:240]}
-
+    headers = {"x-apisports-key":API_FOOTBALL_KEY,"x-rapidapi-key":API_FOOTBALL_KEY,
+               "Accept":"application/json","User-Agent":"WBR-ApiFootball-Adapter/1.0"}
+    rows_by_id = {}
+    reports = []
+    for label, params in (("schedule", {"date":target_date}), ("live", {"live":"all"})):
+        try:
+            payload, response_headers = fetch_json(
+                "https://v3.football.api-sports.io/fixtures?" + urlencode(params), headers)
+            items = payload.get("response", []) if isinstance(payload,dict) else []
+            accepted = 0
+            for item in items if isinstance(items,list) else []:
+                if not isinstance(item,dict): continue
+                fixture=item.get("fixture") or {}; teams=item.get("teams") or {}
+                home=teams.get("home") or {}; away=teams.get("away") or {}
+                league=item.get("league") or {}; goals=item.get("goals") or {}
+                fid=fixture.get("id"); kickoff=fixture.get("date")
+                if fid is None or not home.get("name") or not away.get("name") or not kickoff: continue
+                row={"provider":"API-Football","source":"API-Football","sport":"football",
+                    "source_match_id":str(fid),"provider_match_id":str(fid),
+                    "provider_match_key":"API-Football:"+str(fid),"kickoff_utc":str(kickoff),
+                    "home_team_original":str(home["name"]),"away_team_original":str(away["name"]),
+                    "competition_name":league.get("name"),
+                    "status":(fixture.get("status") or {}).get("short"),
+                    "home_score":goals.get("home"),"away_score":goals.get("away"),
+                    "is_live_feed":label=="live","raw_provider_fields":item,
+                    "retrieved_at_utc":datetime.now(timezone.utc).isoformat()}
+                if label=="live": row["is_live"]=True
+                rows_by_id[str(fid)]=row
+                accepted += 1
+            reports.append({"feed":label,"status":"OK" if accepted else "EMPTY",
+                            "fixtures":accepted,"http_status":200,
+                            "remaining":response_headers.get("x-ratelimit-requests-remaining")})
+        except urllib.error.HTTPError as exc:
+            reports.append({"feed":label,"status":"HTTP_ERROR","http_status":exc.code})
+        except Exception as exc:
+            reports.append({"feed":label,"status":"ERROR","message":str(exc)[:200]})
+    rows=list(rows_by_id.values())
+    live_count=sum(1 for row in rows if row.get("is_live"))
+    schedule_report=next((x for x in reports if x["feed"]=="schedule"),{})
+    live_report=next((x for x in reports if x["feed"]=="live"),{})
+    success=any(x["status"] in ("OK","EMPTY") for x in reports)
+    overall="OK" if all(x["status"] in ("OK","EMPTY") for x in reports) else ("PARTIAL_ERROR" if success else "ERROR")
+    return ({"provider":"API-Football","matches":rows} if success else None), {
+        "provider":"API-Football","status":overall,"fixtures":len(rows),
+        "scheduled_fixtures":schedule_report.get("fixtures",0),
+        "live_fixtures":live_count,"feeds":reports,"query_date":target_date,
+        "scope":"date schedule plus dedicated live=all endpoint"
+    }
 
 
 def fetch_football_data_org(target_date):
@@ -582,33 +601,54 @@ def fetch_json(url, headers):
         body = response.read()
         return json.loads(body.decode("utf-8")), dict(response.headers)
 
-def provider_status():
-    # Use the registry shipped with this backend. Older builds referenced a
-    # provider_catalog.json file that is not part of the current package.
-    registry_path = Path(__file__).parent / "provider_registry.json"
-    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+def load_provider_catalog():
+    # provider_catalog.json is the checked-in source of truth in this deployment.
+    # Older code looked for provider_registry.json, which is not shipped here.
+    catalog_path = Path(__file__).parent / "provider_catalog.json"
+    if not catalog_path.is_file():
+        return {"schema_version":"1.0","providers":[]}
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("providers"), list):
+        raise RuntimeError("provider_catalog.json has an invalid schema")
+    return catalog
+
+
+def source_registry():
     items = []
-    for p in registry.get("providers", []):
+    for p in load_provider_catalog().get("providers", []):
+        if not isinstance(p, dict): continue
+        name = p.get("name") or "Unknown"
         env = p.get("secret_env")
-        configured = bool(os.environ.get(env, "")) if env else None
-        adapter = p.get("adapter_status", "unknown")
-        declared = p.get("status", "NOT_TESTED")
+        configured = bool(os.environ.get(env, "")) if env else True
+        adapter = p.get("integration_status", "not_tested")
+        enabled = bool(p.get("enabled", False))
         if env and not configured:
             status = "MISSING_SERVER_SECRET"
-        elif adapter in ("existing_user_integration_to_reuse", "payload_normalizer_implemented_transport_not_configured"):
-            status = declared
+        elif adapter in ("verified", "adapter_present_unverified") and enabled:
+            status = "REGISTERED_ADAPTER"
+        elif adapter in ("verified", "adapter_present_unverified"):
+            status = "ADAPTER_AVAILABLE_DISABLED"
         else:
-            status = declared
+            status = str(adapter).upper()
         items.append({
-            "provider": p.get("provider_name", "Unknown"),
-            "configured": configured,
-            "scope": ",".join(p.get("supported_sports", [])) or "not_declared",
-            "integration_status": adapter,
-            "status": status,
-            "enabled": bool(p.get("enabled", False)),
-            "notes": p.get("notes")
+            "name":name,"provider":name,"provider_name":name,
+            "configured":configured,"secret_required":bool(env),
+            "scope":p.get("scope","not_declared"),
+            "integration_status":adapter,"adapter_status":adapter,
+            "status":status,"enabled":enabled,
+            "notes":p.get("notes"),"quota_remaining":p.get("quota_remaining"),
+            "last_success":p.get("last_success"),"last_error":p.get("last_error")
         })
-    return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem","note":"Provider registration does not imply a working API adapter."}
+    return items
+
+
+def provider_status():
+    return {
+        "providers":source_registry(),
+        "sync_protected":bool(SYNC_TOKEN),
+        "storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem",
+        "note":"Registry status is not a live health check; only sync results confirm provider availability."
+    }
 
 def perform_sync(body):
     target_date = str(body.get("date") or date.today().isoformat())
@@ -848,7 +888,7 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             "/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
             "/api/v1/health": lambda: {"status":"ok","service":"wbr-backend","mode":"provider-ready","data_dir_exists":DATA.exists()},
-            "/api/v1/sources": lambda: read_json("sources.json", []),
+            "/api/v1/sources": lambda: source_registry(),
             "/api/v1/matches": lambda: read_json("matches.json", []),
             "/api/v1/odds": lambda: read_json("odds.json", []),
             "/api/v1/forecasts": lambda: read_json("forecasts.json", []),

@@ -22,7 +22,7 @@ jobs:
           output: REPO_MAP.md
           style: markdown
           compress: true
-          ignore: "**/node_modules/**,**/dist/**,**/build/**,**/.git/**,**/coverage/**,**/*.lock,**/*.map"
+          ignore: "**/node_modules/**,**/dist/**,**/build/**,**/.git/**,**/coverage/**,**/__pycache__/**,**/*.pyc,**/*.lock,**/*.map,**/*.zip,**/*.jpg,**/*.jpeg,**/*.png,**/*.webp,**/*.pdf,**/*.csv,**/*.parquet,**/*.sqlite,**/*.db,**/exports/**,**/data/**"
       - name: Commit refreshed map
         uses: stefanzweifel/git-auto-commit-action@v5
         with:

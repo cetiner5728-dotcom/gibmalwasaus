@@ -596,6 +596,68 @@ def read_json(name, default):
     except (OSError, ValueError):
         return default
 
+
+def read_json_page(name, limit, offset):
+    """Read only the Supabase chunks needed for one page; do not hydrate the full dataset."""
+    if not supabase_enabled():
+        records = read_json(name, [])
+        if not isinstance(records, list):
+            raise RuntimeError("Stored " + name + " payload is not an array")
+        return records[offset:offset + limit], len(records)
+
+    manifest_query = urlencode({"select":"id,payload","id":"eq." + name})
+    rows = supabase_request("GET", query=manifest_query) or []
+    if not rows:
+        return [], 0
+    root = rows[0].get("payload")
+    is_chunked = isinstance(root, dict) and (
+        root.get("__wbr_chunked__") is True or root.get("kind") == "list"
+    )
+    if not is_chunked:
+        if not isinstance(root, list):
+            raise RuntimeError("Stored " + name + " payload is not an array")
+        return root[offset:offset + limit], len(root)
+
+    count = root.get("chunks", root.get("chunk_count", root.get("total_chunks")))
+    total = root.get("total_items")
+    prefix = str(root.get("chunk_prefix") or (name + "::chunk::"))
+    if not isinstance(count, int) or count < 0:
+        raise RuntimeError("Invalid Supabase chunk count for " + name)
+    if not isinstance(total, int) or total < 0:
+        # Older manifests may omit total_items; preserve compatibility rather than guessing.
+        records = read_json(name, [])
+        if not isinstance(records, list):
+            raise RuntimeError("Stored " + name + " payload is not an array")
+        return records[offset:offset + limit], len(records)
+    if count == 0 or offset >= total:
+        return [], total
+
+    chunk_size = (total + count - 1) // count
+    first = offset // chunk_size
+    last = min(count - 1, (offset + limit - 1) // chunk_size)
+    expected_ids = [prefix + str(index).zfill(5) for index in range(first, last + 1)]
+    chunk_query = urlencode({
+        "select":"id,payload",
+        "id":"in.(" + ",".join(expected_ids) + ")",
+    })
+    chunk_rows = supabase_request("GET", query=chunk_query) or []
+    by_id = {row.get("id"): row.get("payload") for row in chunk_rows}
+    missing = [chunk_id for chunk_id in expected_ids if chunk_id not in by_id]
+    if missing:
+        raise RuntimeError(
+            "Incomplete Supabase page for " + name + ": missing " + str(len(missing)) + " chunk(s)"
+        )
+
+    records = []
+    for chunk_id in expected_ids:
+        part = by_id[chunk_id]
+        if not isinstance(part, list):
+            raise RuntimeError("Invalid Supabase chunk payload for " + name)
+        records.extend(part)
+    local_offset = offset - first * chunk_size
+    return records[local_offset:local_offset + limit], total
+
+
 def write_json(name, value):
     if supabase_enabled():
         if isinstance(value, list):
@@ -905,11 +967,7 @@ class Handler(BaseHTTPRequestHandler):
                 if limit < 1 or offset < 0:
                     raise ValueError("limit must be positive and offset must be non-negative")
                 limit = min(limit, 500)
-                records = read_json(filename, [])
-                if not isinstance(records, list):
-                    raise RuntimeError("Stored " + resource + " payload is not an array")
-                total = len(records)
-                items = records[offset:offset + limit]
+                items, total = read_json_page(filename, limit, offset)
                 return self._send(200, {
                     "resource": resource,
                     "items": items,

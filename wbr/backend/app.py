@@ -620,6 +620,17 @@ class Handler(BaseHTTPRequestHandler):
         radar=build_odds_radar(odds)
         write_json("odds_radar.json",radar)
         write_json("last_sync.json",result)
+        # Safe operational diagnostics: never emit API keys, headers, or raw provider payloads.
+        provider_summary = [
+            {"provider": p.get("provider"), "status": p.get("status"),
+             "fixtures": p.get("fixtures"), "http_status": p.get("http_status"),
+             "message": str(p.get("message", ""))[:180] if p.get("status") in ("ERROR", "HTTP_ERROR", "PARTIAL_ERROR", "MISSING_SERVER_SECRET") else None}
+            for p in result.get("providers", []) if isinstance(p, dict)
+        ]
+        print(json.dumps({"event":"wbr_sync_completed","date":target_date,
+            "provider_summary":provider_summary,
+            "fixture_merge":result.get("fixture_merge"),
+            "timestamp_utc":stamp}, ensure_ascii=False, default=str), flush=True)
         return self._send(200,result)
 
     def log_message(self, fmt, *args):

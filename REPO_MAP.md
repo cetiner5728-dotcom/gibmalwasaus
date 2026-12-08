@@ -213,6 +213,12 @@ jobs:
 name: WBR backend sync validation
 
 on:
+  push:
+    branches:
+      - wbr-deploy
+    paths:
+      - "wbr/backend/**"
+      - ".github/workflows/wbr-backend-validation.yml"
   pull_request:
     branches:
       - wbr-deploy

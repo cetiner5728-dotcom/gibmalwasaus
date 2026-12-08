@@ -54,60 +54,89 @@ def persist_fixture_batches(batches, stamp):
     return applied
 
 def fetch_legacy_keyless_providers(target_date):
-    """Reuse the old WBR backend's public, keyless fixture sources."""
+    """Restore the legacy WBR keyless SportScore feed parsing and OpenLigaDB fixtures."""
     batches, reports = [], []
+
+    def first(obj, *keys):
+        if not isinstance(obj, dict): return None
+        for key in keys:
+            value = obj.get(key)
+            if value not in (None, ""): return value
+        return None
+
+    def team_name(value):
+        if isinstance(value, str): return value.strip() or None
+        if isinstance(value, dict):
+            return first(value, "displayName", "display_name", "name", "team_name", "teamName", "shortName", "fullName")
+        return None
+
+    def sportscore_rows(payload):
+        if isinstance(payload, list): return payload
+        if not isinstance(payload, dict): return []
+        for key in ("matches", "fixtures", "data", "results", "events"):
+            value = payload.get(key)
+            if isinstance(value, list): return value
+            if isinstance(value, dict):
+                for nested in ("matches", "fixtures", "items", "results", "events"):
+                    if isinstance(value.get(nested), list): return value[nested]
+        return []
+
     for sport in ("football", "basketball", "cricket", "tennis"):
+        provider = "SportScore:" + sport
         try:
-            urls = [
-                "https://sportscore.com/api/widget/matches/?" + urlencode({"sport": sport, "limit": 50}),
-                "https://sportscore.com/api/v1/fixtures/?" + urlencode({"sport": sport, "date": target_date, "status": "upcoming", "limit": 50}),
-            ]
-            rows, seen, rejected = [], set(), 0
-            for url in urls:
-                payload, _ = fetch_json(url, {"Accept": "application/json", "User-Agent": "WorldBettingRadar/1.0"})
-                candidates = payload if isinstance(payload, list) else []
-                if isinstance(payload, dict):
-                    for key in ("matches", "fixtures", "data", "results", "events"):
-                        value = payload.get(key)
-                        if isinstance(value, list):
-                            candidates = value
-                            break
-                        if isinstance(value, dict):
-                            candidates = next((value[k] for k in ("matches", "fixtures", "items", "results") if isinstance(value.get(k), list)), [])
-                        if candidates: break
-                for item in candidates:
-                    if not isinstance(item, dict):
-                        rejected += 1
-                        continue
-                    def team(v):
-                        if isinstance(v, str): return v.strip()
-                        if isinstance(v, dict): return v.get("displayName") or v.get("display_name") or v.get("name") or v.get("team_name")
-                        return None
-                    home = team(item.get("home_team") or item.get("home") or item.get("homeTeam"))
-                    away = team(item.get("away_team") or item.get("away") or item.get("awayTeam"))
-                    kickoff = item.get("kickoff_utc") or item.get("kickoff") or item.get("start_time") or item.get("match_date") or item.get("date") or item.get("datetime") or item.get("matchDateTimeUTC")
-                    if isinstance(kickoff, dict): kickoff = kickoff.get("utc") or kickoff.get("datetime") or kickoff.get("date") or kickoff.get("timestamp")
-                    if not home or not away or not kickoff:
-                        rejected += 1
-                        continue
-                    native_id = item.get("id") or item.get("match_id") or item.get("fixture_id") or item.get("event_id")
-                    key = str(native_id) if native_id is not None else "|".join((str(kickoff), str(home), str(away)))
-                    if key in seen: continue
-                    seen.add(key)
-                    comp = item.get("competition") or item.get("league") or item.get("tournament")
-                    if isinstance(comp, dict): comp = comp.get("name") or comp.get("title")
-                    rows.append({"provider":"SportScore","source":"SportScore","sport":sport,
-                        "source_match_id":key,"provider_match_id":key,"provider_match_key":"SportScore:"+sport+":"+key,
-                        "kickoff_utc":str(kickoff),"home_team_original":str(home),"away_team_original":str(away),
-                        "competition_name":comp,"status":item.get("status") or item.get("state"),
-                        "home_score":item.get("home_score"),"away_score":item.get("away_score"),
-                        "raw_provider_fields":item,"retrieved_at_utc":datetime.now(timezone.utc).isoformat()})
-            batches.append({"provider":"SportScore:"+sport,"matches":rows})
-            reports.append({"provider":"SportScore:"+sport,"status":"OK" if rows else "EMPTY","fixtures":len(rows),"rejected":rejected,"query_date":target_date,"note":"No normalizable fixtures returned by either public endpoint."})
+            matches_url = "https://sportscore.com/api/widget/matches/?" + urlencode({"sport": sport, "limit": 50})
+            fixtures_url = "https://sportscore.com/api/v1/fixtures/?" + urlencode({"sport": sport, "date": target_date, "status": "upcoming", "limit": 50})
+            payload, headers = fetch_json(matches_url, {"Accept": "application/json", "User-Agent": "WorldBettingRadar/1.0"})
+            upcoming_payload, upcoming_headers = fetch_json(fixtures_url, {"Accept": "application/json", "User-Agent": "WorldBettingRadar/1.0"})
+            recent_rows, upcoming_rows = sportscore_rows(payload), sportscore_rows(upcoming_payload)
+            normalized, seen, rejected = [], set(), 0
+            for item in list(recent_rows) + list(upcoming_rows):
+                if not isinstance(item, dict):
+                    rejected += 1
+                    continue
+                home = team_name(first(item, "home_team", "home", "homeTeam", "home_name", "homeName", "team1"))
+                away = team_name(first(item, "away_team", "away", "awayTeam", "away_name", "awayName", "team2"))
+                kickoff = first(item, "kickoff_utc", "kickoff", "start_time", "match_date", "date", "datetime", "matchDateTimeUTC", "time", "start_at", "startTime")
+                if isinstance(kickoff, dict):
+                    kickoff = first(kickoff, "utc", "datetime", "date", "timestamp", "start")
+                if not home or not away or not kickoff:
+                    rejected += 1
+                    continue
+                native_id = first(item, "id", "match_id", "fixture_id", "event_id", "slug", "match_slug")
+                key = str(native_id) if native_id is not None else "|".join((str(kickoff), home, away))
+                if key in seen: continue
+                seen.add(key)
+                competition_obj = first(item, "competition", "league", "tournament")
+                competition = first(item, "competition_name", "competitionName", "league_name", "leagueName")
+                if isinstance(competition_obj, dict):
+                    competition = competition or first(competition_obj, "name", "title", "slug")
+                elif competition is None and isinstance(competition_obj, str):
+                    competition = competition_obj
+                score_home = first(item, "home_score", "home_goals", "homeScore", "score_home")
+                score_away = first(item, "away_score", "away_goals", "awayScore", "score_away")
+                normalized.append({
+                    "provider":"SportScore", "source":"SportScore", "sport":sport,
+                    "source_match_id":key, "provider_match_id":key,
+                    "provider_match_key":"SportScore:" + sport + ":" + key,
+                    "kickoff_utc":str(kickoff), "home_team_original":home, "away_team_original":away,
+                    "competition_name":competition, "status":first(item, "status", "state"),
+                    "home_score":score_home, "away_score":score_away,
+                    "raw_provider_fields":item, "retrieved_at_utc":datetime.now(timezone.utc).isoformat()
+                })
+            batches.append({"provider":provider,"matches":normalized})
+            reports.append({
+                "provider":provider, "status":"OK" if normalized else "NO_NORMALIZABLE_FIXTURES",
+                "fixtures":len(normalized), "recent_live_received":len(recent_rows),
+                "upcoming_received":len(upcoming_rows), "rejected":rejected,
+                "cache_control":headers.get("Cache-Control") or upcoming_headers.get("Cache-Control"),
+                "query_date":target_date,
+                "note":"Legacy keyless SportScore endpoints; recent/live plus date-scoped upcoming fixtures."
+            })
         except urllib.error.HTTPError as exc:
-            reports.append({"provider":"SportScore:"+sport,"status":"HTTP_ERROR","http_status":exc.code})
+            reports.append({"provider":provider,"status":"HTTP_ERROR","http_status":exc.code})
         except Exception as exc:
-            reports.append({"provider":"SportScore:"+sport,"status":"ERROR","message":str(exc)[:240]})
+            reports.append({"provider":provider,"status":"ERROR","message":str(exc)[:240]})
+
     for league in ("bl1", "bl2", "bl3"):
         try:
             season = int(target_date[:4])

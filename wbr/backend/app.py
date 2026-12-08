@@ -221,7 +221,7 @@ def fetch_legacy_keyless_providers(target_date):
     except Exception as exc:
         reports.append({"provider":"TheSportsDB","status":"ERROR","message":str(exc)[:200]})
 
-    for sport in ("football", "basketball", "cricket", "tennis"):
+    def fetch_sport(sport):
         provider = "SportScore:" + sport
         try:
             matches_url = "https://sportscore.com/api/widget/matches/?" + urlencode({"sport": sport, "limit": 50})
@@ -277,7 +277,10 @@ def fetch_legacy_keyless_providers(target_date):
         except Exception as exc:
             reports.append({"provider":provider,"status":"ERROR","message":str(exc)[:240]})
 
-    for league in ("bl1", "bl2", "bl3"):
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="wbr-sportscore") as pool:
+        list(pool.map(fetch_sport, ("football", "basketball", "cricket", "tennis")))
+
+    def fetch_openligadb_league(league):
         try:
             season = int(target_date[:4])
             payload, _ = fetch_json("https://api.openligadb.de/getmatchdata/"+league+"/"+str(season),
@@ -309,6 +312,9 @@ def fetch_legacy_keyless_providers(target_date):
             reports.append({"provider":"OpenLigaDB:"+league,"status":"HTTP_ERROR","http_status":exc.code})
         except Exception as exc:
             reports.append({"provider":"OpenLigaDB:"+league,"status":"ERROR","message":str(exc)[:240]})
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="wbr-openligadb") as pool:
+        list(pool.map(fetch_openligadb_league, ("bl1", "bl2", "bl3")))
+
     return batches, reports
 
 
@@ -698,31 +704,45 @@ def perform_sync(body):
             result["providers"].extend(om_reports)
         except (TypeError, ValueError) as exc:
             result["providers"].append({"provider":"Open-Matchday","status":"INVALID_OPTIONS","message":str(exc)[:160]})
-    if body.get("api_ninjas", True):
-        ninjas_batches, ninjas_report = fetch_api_ninjas_football(target_date)
-        batches.extend(ninjas_batches)
-        result["providers"].append(ninjas_report)
-    if body.get("football_data_org", True):
-        fd_batch, fd_report = fetch_football_data_org(target_date)
-        if fd_batch is not None:
-            batches.append(fd_batch)
-        result["providers"].append(fd_report)
-    if body.get("api_football", True):
-        api_fb_batch, api_fb_report = fetch_api_football_live(target_date)
-        if api_fb_batch is not None:
-            batches.append(api_fb_batch)
-        result["providers"].append(api_fb_report)
-    if body.get("espn", True):
-        espn_batches,espn_reports=fetch_espn_day(target_date)
-        batches.extend(espn_batches); result["providers"].extend(espn_reports)
-    if body.get("sportscore", True) or body.get("openligadb", True):
-        legacy_batches, legacy_reports = fetch_legacy_keyless_providers(target_date)
-        if body.get("sportscore", True):
-            batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("SportScore:")])
-            result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("SportScore:")])
-        if body.get("openligadb", True):
-            batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("OpenLigaDB:")])
-            result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("OpenLigaDB:")])
+    # Independent provider collectors run concurrently. A slow feed must not
+    # serialize every other adapter; each HTTP request is separately bounded.
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix="wbr-provider") as pool:
+        futures = {}
+        if body.get("api_ninjas", True):
+            futures["api_ninjas"] = pool.submit(fetch_api_ninjas_football, target_date)
+        if body.get("football_data_org", True):
+            futures["football_data_org"] = pool.submit(fetch_football_data_org, target_date)
+        if body.get("api_football", True):
+            futures["api_football"] = pool.submit(fetch_api_football_live, target_date)
+        if body.get("espn", True):
+            futures["espn"] = pool.submit(fetch_espn_day, target_date)
+        if body.get("sportscore", True) or body.get("openligadb", True):
+            futures["legacy"] = pool.submit(fetch_legacy_keyless_providers, target_date)
+
+        if "api_ninjas" in futures:
+            ninjas_batches, ninjas_report = futures["api_ninjas"].result()
+            batches.extend(ninjas_batches)
+            result["providers"].append(ninjas_report)
+        if "football_data_org" in futures:
+            fd_batch, fd_report = futures["football_data_org"].result()
+            if fd_batch is not None: batches.append(fd_batch)
+            result["providers"].append(fd_report)
+        if "api_football" in futures:
+            api_fb_batch, api_fb_report = futures["api_football"].result()
+            if api_fb_batch is not None: batches.append(api_fb_batch)
+            result["providers"].append(api_fb_report)
+        if "espn" in futures:
+            espn_batches, espn_reports = futures["espn"].result()
+            batches.extend(espn_batches)
+            result["providers"].extend(espn_reports)
+        if "legacy" in futures:
+            legacy_batches, legacy_reports = futures["legacy"].result()
+            if body.get("sportscore", True):
+                batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("SportScore:")])
+                result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("SportScore:")])
+            if body.get("openligadb", True):
+                batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("OpenLigaDB:")])
+                result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("OpenLigaDB:")])
     if body.get("puntersedge", True):
         if not PUNTERSEDGE_KEY:
             result["providers"].append({"provider":"PuntersEdge","status":"MISSING_SERVER_SECRET"})

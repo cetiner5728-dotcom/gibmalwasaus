@@ -807,10 +807,16 @@ class Handler(BaseHTTPRequestHandler):
                 cache_key = target_date + "|" + season + "|" + ",".join(league_codes)
                 cached = read_json("openfootball_cache.json", None)
                 cache_hit = False
-                if isinstance(cached, dict) and cached.get("cache_key") == cache_key:
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("cache_key") == cache_key
+                    and isinstance(cached.get("batches"), list)
+                    and isinstance(cached.get("reports"), list)
+                ):
                     try:
                         cached_at = datetime.fromisoformat(str(cached.get("fetched_at_utc", "")).replace("Z", "+00:00"))
-                        cache_hit = (datetime.now(timezone.utc) - cached_at).total_seconds() < 21600
+                        cache_age = (datetime.now(timezone.utc) - cached_at).total_seconds()
+                        cache_hit = 0 <= cache_age < 21600
                     except (TypeError, ValueError):
                         cache_hit = False
                 if cache_hit:

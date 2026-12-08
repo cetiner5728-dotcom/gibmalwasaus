@@ -24,6 +24,15 @@ if _MODULE_BUNDLE.is_file():
             _dest.parent.mkdir(parents=True, exist_ok=True)
             _dest.write_bytes(_bundle.read(_name))
 from wbr_sync_coordinator import apply_provider_batches
+# Temporary safe source diagnostics for the slow Frankfurt merge path.
+# Logs only the implementation of the imported merge function, never runtime data or secrets.
+try:
+    import inspect
+    print("WBR_SYNC_ALGORITHM_SOURCE_BEGIN", flush=True)
+    print(inspect.getsource(apply_provider_batches), flush=True)
+    print("WBR_SYNC_ALGORITHM_SOURCE_END", flush=True)
+except Exception as _source_error:
+    print("WBR_SYNC_ALGORITHM_SOURCE_UNAVAILABLE " + str(_source_error)[:200], flush=True)
 from wbr_sources.espn import normalize_response as normalize_espn_response
 from wbr_sources.fixture_csv import normalize_csv
 from wbr_moviodds_pipeline import process_moviodds_payload

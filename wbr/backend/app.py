@@ -53,6 +53,100 @@ def persist_fixture_batches(batches, stamp):
     write_json("canonical_schedule_report.json", canonical)
     return applied
 
+
+def fetch_open_matchday(season="2627", offset=0, limit=15):
+    """Import a bounded slice of Open-Matchday daily CSVs; supplemental, non-live data."""
+    base = "https://raw.githubusercontent.com/oladeeayo/open-matchday/master"
+    start = max(0, int(offset))
+    count = min(max(int(limit), 1), 20)
+    headers = {"User-Agent":"WorldBettingRadar/1.0", "Accept":"text/csv"}
+    try:
+        summary_payload, _ = fetch_json(base + "/build_summary.json", {"User-Agent":"WorldBettingRadar/1.0","Accept":"application/json"})
+        leagues = summary_payload.get("leagues", []) if isinstance(summary_payload, dict) else []
+        if not isinstance(leagues, list) or not leagues:
+            raise ValueError("Open-Matchday build summary has no league list")
+        selected = leagues[start:start + count]
+        batches, reports = [], []
+        total_results = total_fixtures = rejected = 0
+        for league in selected:
+            folder = str(league.get("folder", "")).strip("/")
+            name = league.get("league") or folder.rsplit("/", 1)[-1]
+            if not folder.startswith("data/") or ".." in folder.split("/"):
+                reports.append({"provider":"Open-Matchday","league":name,"status":"INVALID_FOLDER"})
+                continue
+            normalized = []
+            for kind in ("results", "fixtures"):
+                csv_url = base + "/" + folder + "/" + kind + "_" + str(season) + ".csv"
+                try:
+                    request = urllib.request.Request(csv_url, headers=headers, method="GET")
+                    with urllib.request.urlopen(request, timeout=12) as response:
+                        csv_text = response.read(4 * 1024 * 1024 + 1).decode("utf-8-sig")
+                    if len(csv_text.encode("utf-8")) > 4 * 1024 * 1024:
+                        raise ValueError("CSV exceeds 4 MiB safety limit")
+                    before_count = len(normalized)
+                    for row in csv.DictReader(io.StringIO(csv_text)):
+                        home = (row.get("home") or "").strip()
+                        away = (row.get("away") or "").strip()
+                        match_date = (row.get("date") or "").strip()
+                        if not home or not away or not match_date:
+                            rejected += 1
+                            continue
+                        kickoff = match_date
+                        if (row.get("time") or "").strip():
+                            kickoff += "T" + row["time"].strip() + ":00+01:00"
+                        native_id = "|".join((match_date, home.casefold(), away.casefold()))
+                        try:
+                            home_score = int(row["ft_home"]) if row.get("ft_home") not in (None, "") else None
+                        except (TypeError, ValueError):
+                            home_score = None
+                        try:
+                            away_score = int(row["ft_away"]) if row.get("ft_away") not in (None, "") else None
+                        except (TypeError, ValueError):
+                            away_score = None
+                        item = {
+                            "provider":"Open-Matchday","source":"Open-Matchday","sport":"football",
+                            "source_match_id":native_id,"provider_match_id":native_id,
+                            "provider_match_key":"Open-Matchday:"+native_id,
+                            "kickoff_utc":kickoff,"home_team_original":home,"away_team_original":away,
+                            "competition_name":name,"status":"FINISHED" if kind == "results" else "SCHEDULED",
+                            "home_score":home_score,"away_score":away_score,
+                            "season":str(season),"gameweek":row.get("gw") or None,
+                            "half_time_home":row.get("ht_home") or None,
+                            "half_time_away":row.get("ht_away") or None,
+                            "half_time_result":row.get("ht_result") or None,
+                            "source_dataset":"open-matchday",
+                            "stats_availability":{key:(row.get(key) or None) for key in (
+                                "home_shots","away_shots","home_target","away_target",
+                                "home_fouls","away_fouls","home_corners","away_corners",
+                                "home_corners_1h","away_corners_1h","home_corners_2h","away_corners_2h",
+                                "home_yellow","away_yellow","home_red","away_red","goal_minutes")},
+                            "raw_provider_fields":row,
+                            "retrieved_at_utc":datetime.now(timezone.utc).isoformat()
+                        }
+                        normalized.append(item)
+                    kind_count = len(normalized) - before_count
+                    if kind == "results": total_results += kind_count
+                    else: total_fixtures += kind_count
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 404:
+                        reports.append({"provider":"Open-Matchday","league":name,"dataset":kind,"status":"HTTP_ERROR","http_status":exc.code})
+                except Exception as exc:
+                    reports.append({"provider":"Open-Matchday","league":name,"dataset":kind,"status":"ERROR","message":str(exc)[:180]})
+            if normalized:
+                batches.append({"provider":"Open-Matchday:"+str(name),"matches":normalized})
+            reports.append({"provider":"Open-Matchday","league":name,"status":"OK" if normalized else "NO_ROWS","fixtures_and_results":len(normalized)})
+        reports.insert(0, {
+            "provider":"Open-Matchday","status":"OK" if batches else "NO_DATA",
+            "season":str(season),"league_offset":start,"leagues_requested":len(selected),
+            "leagues_total":len(leagues),"result_rows":total_results,"fixture_rows":total_fixtures,
+            "rejected":rejected,"next_offset":start+len(selected) if start+len(selected)<len(leagues) else None,
+            "note":"Daily CSV dataset, not live. Missing stats remain null. Personal/non-commercial research only; attribution and upstream terms apply."
+        })
+        return batches, reports
+    except Exception as exc:
+        return [], [{"provider":"Open-Matchday","status":"ERROR","message":str(exc)[:240]}]
+
+
 def fetch_legacy_keyless_providers(target_date):
     """Restore the legacy WBR keyless SportScore feed parsing and OpenLigaDB fixtures."""
     batches, reports = [], []
@@ -587,6 +681,17 @@ class Handler(BaseHTTPRequestHandler):
                     result["providers"].append({"provider":"SportAPI.ai","status":"OK","fixtures":len(normalized),"rate_limit_remaining":headers.get("X-RateLimit-Remaining")})
                 except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
                 except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
+        # Open-Matchday is a supplemental historical/daily dataset, never a core live feed.
+        if body.get("open_matchday", True):
+            om_season = str(body.get("open_matchday_season") or os.environ.get("OPEN_MATCHDAY_SEASON", "2627"))
+            try:
+                om_offset = int(body.get("open_matchday_offset", 0))
+                om_limit = int(body.get("open_matchday_limit", 10))
+                om_batches, om_reports = fetch_open_matchday(om_season, om_offset, om_limit)
+                batches.extend(om_batches)
+                result["providers"].extend(om_reports)
+            except (TypeError, ValueError) as exc:
+                result["providers"].append({"provider":"Open-Matchday","status":"INVALID_OPTIONS","message":str(exc)[:160]})
         if body.get("api_ninjas", True):
             ninjas_batches, ninjas_report = fetch_api_ninjas_football(target_date)
             batches.extend(ninjas_batches)

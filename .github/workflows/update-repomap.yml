@@ -1,0 +1,30 @@
+name: Refresh REPO_MAP
+on:
+  push:
+    branches: [wbr-deploy]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: repomap-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  repomap:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Generate repository map snapshot
+        uses: yamadashy/repomix/.github/actions/repomix@main
+        with:
+          output: REPO_MAP.md
+          style: markdown
+          compress: true
+          ignore: "**/node_modules/**,**/dist/**,**/build/**,**/.git/**,**/coverage/**,**/*.lock,**/*.map"
+      - name: Commit refreshed map
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "chore: refresh REPO_MAP"
+          file_pattern: REPO_MAP.md

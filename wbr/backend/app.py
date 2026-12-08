@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """WBR backend bridge with server-side provider sync. No synthetic data."""
-import json, os, csv, io, urllib.request, urllib.error
+import json, os, csv, io, re, threading, uuid, urllib.request, urllib.error
 from datetime import datetime, timezone, date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,6 +39,11 @@ PUNTERSEDGE_KEY = os.environ.get("PUNTERSEDGE_API_KEY", "")
 SYNC_TOKEN = os.environ.get("WBR_SYNC_TOKEN", "")
 ESPN_LEAGUES = [x.strip() for x in os.environ.get("WBR_ESPN_LEAGUES", "eng.1,esp.1,ger.1,ita.1,fra.1,usa.1").split(",") if x.strip()]
 MAX_IMPORT_BYTES = 4 * 1024 * 1024
+
+SYNC_JOBS = {}
+SYNC_JOBS_LOCK = threading.RLock()
+ACTIVE_SYNC_JOB_ID = None
+MAX_SYNC_JOBS = 100
 
 def rebuild_canonical(matches):
     from wbr_canonical_schedule import build_canonical_schedule
@@ -307,7 +312,7 @@ def fetch_legacy_keyless_providers(target_date):
 
 
 
-def fetch_api_football_live():
+def fetch_api_football_live(target_date):
     """Fetch real live football fixtures from API-Sports v3 when a key is configured."""
     if not API_FOOTBALL_KEY:
         return None, {"provider":"API-Football","status":"MISSING_SERVER_SECRET"}
@@ -585,6 +590,141 @@ def provider_status():
         })
     return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem","note":"Provider registration does not imply a working API adapter."}
 
+def perform_sync(body):
+    target_date = str(body.get("date") or date.today().isoformat())
+    try:
+        date.fromisoformat(target_date)
+    except ValueError:
+        raise ValueError("invalid_date")
+    stamp=datetime.now(timezone.utc).isoformat()
+    result={"date":target_date,"retrieved_at_utc":stamp,"providers":[]}
+    batches=[]
+    if body.get("sportapi", True):
+        if not SPORTAPI_KEY:
+            result["providers"].append({"provider":"SportAPI.ai","status":"MISSING_SERVER_SECRET"})
+        else:
+            try:
+                payload,headers=fetch_json("https://sportapi.ai/api/fixtures/date/"+target_date,{"X-Api-Key":SPORTAPI_KEY,"Accept":"application/json"})
+                fixtures=payload.get("data") if isinstance(payload,dict) else payload
+                if fixtures is None and isinstance(payload,dict): fixtures=payload.get("fixtures",[])
+                if not isinstance(fixtures,list): fixtures=[]
+                normalized=[]
+                for item in fixtures:
+                    if isinstance(item,dict):
+                        row=dict(item); row.setdefault("provider","SportAPI.ai"); row.setdefault("source","SportAPI.ai")
+                        row.setdefault("retrieved_at_utc",stamp); row.setdefault("provider_match_id",row.get("id")); row.setdefault("provider_match_key",str(row.get("id")) if row.get("id") is not None else None)
+                        normalized.append(row)
+                batches.append({"provider":"SportAPI.ai","matches":normalized})
+                result["providers"].append({"provider":"SportAPI.ai","status":"OK","fixtures":len(normalized),"rate_limit_remaining":headers.get("X-RateLimit-Remaining")})
+            except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
+            except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
+    # Open-Matchday is a supplemental historical/daily dataset, never a core live feed.
+    if body.get("open_matchday", True):
+        om_season = str(body.get("open_matchday_season") or os.environ.get("OPEN_MATCHDAY_SEASON", "2627"))
+        try:
+            om_offset = int(body.get("open_matchday_offset", 0))
+            om_limit = int(body.get("open_matchday_limit", 10))
+            om_batches, om_reports = fetch_open_matchday(om_season, om_offset, om_limit)
+            batches.extend(om_batches)
+            result["providers"].extend(om_reports)
+        except (TypeError, ValueError) as exc:
+            result["providers"].append({"provider":"Open-Matchday","status":"INVALID_OPTIONS","message":str(exc)[:160]})
+    if body.get("api_ninjas", True):
+        ninjas_batches, ninjas_report = fetch_api_ninjas_football(target_date)
+        batches.extend(ninjas_batches)
+        result["providers"].append(ninjas_report)
+    if body.get("football_data_org", True):
+        fd_batch, fd_report = fetch_football_data_org(target_date)
+        if fd_batch is not None:
+            batches.append(fd_batch)
+        result["providers"].append(fd_report)
+    if body.get("api_football", True):
+        api_fb_batch, api_fb_report = fetch_api_football_live(target_date)
+        if api_fb_batch is not None:
+            batches.append(api_fb_batch)
+        result["providers"].append(api_fb_report)
+    if body.get("espn", True):
+        espn_batches,espn_reports=fetch_espn_day(target_date)
+        batches.extend(espn_batches); result["providers"].extend(espn_reports)
+    if body.get("sportscore", True) or body.get("openligadb", True):
+        legacy_batches, legacy_reports = fetch_legacy_keyless_providers(target_date)
+        if body.get("sportscore", True):
+            batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("SportScore:")])
+            result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("SportScore:")])
+        if body.get("openligadb", True):
+            batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("OpenLigaDB:")])
+            result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("OpenLigaDB:")])
+    if body.get("puntersedge", True):
+        if not PUNTERSEDGE_KEY:
+            result["providers"].append({"provider":"PuntersEdge","status":"MISSING_SERVER_SECRET"})
+        else:
+            try:
+                payload,headers=fetch_json("https://api.puntersedge.online/v1/sports",{"X-API-Key":PUNTERSEDGE_KEY,"Accept":"application/json"})
+                if not isinstance(payload,list): raise ValueError("Unexpected sports catalogue response")
+                write_json("puntersedge_sports.json",{"retrieved_at_utc":stamp,"sports":payload})
+                result["providers"].append({"provider":"PuntersEdge","status":"OK","sports_count":len(payload),"credits_remaining":headers.get("X-Credits-Remaining"),"credits_used":headers.get("X-Credits-Used"),"note":"Catalogue only; no odds markets requested."})
+            except urllib.error.HTTPError as e: result["providers"].append({"provider":"PuntersEdge","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
+            except Exception as e: result["providers"].append({"provider":"PuntersEdge","status":"ERROR","message":str(e)[:300]})
+    # Apply every successful fixture batch without replacing other providers' rows.
+    if batches:
+        try:
+            applied=persist_fixture_batches(batches,stamp)
+            result["fixture_merge"]={"provider_count":applied["provider_count"],"reports":applied["provider_reports"],"total_source_matches":len(applied["matches"]),"canonical_matches":applied["canonical_schedule"]["count"]}
+        except Exception as e:
+            result["fixture_merge"]={"status":"ERROR","message":str(e)[:300]}
+    if body.get("moviodds", True):
+        if not MOVIODDS_KEY:
+            result["providers"].append({"provider":"MoviOdds","status":"MISSING_SERVER_SECRET"})
+        else:
+            try:
+                payload,headers=fetch_json("https://moviodds.com/odds?sport=soccer",{"X-API-Key":MOVIODDS_KEY,"Accept":"application/json"})
+                existing_matches=read_json("matches.json",[]); existing_odds=read_json("odds.json",[])
+                processed=process_moviodds_payload(payload,existing_matches,existing_odds,retrieved_at_utc=stamp)
+                write_json("moviodds_raw.json",processed["raw_archive"])
+                write_json("odds.json",processed["odds"])
+                write_json("matched_odds.json",processed["matched_odds"])
+                write_json("moviodds_ingest_report.json",processed["ingest_report"])
+                result["providers"].append({"provider":"MoviOdds","status":"OK_NORMALIZED","matched_quotes":processed["matched_odds"]["matched_count"],"unmatched_quotes":processed["matched_odds"]["unmatched_count"]})
+            except urllib.error.HTTPError as e: result["providers"].append({"provider":"MoviOdds","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
+            except Exception as e: result["providers"].append({"provider":"MoviOdds","status":"ERROR","message":str(e)[:300]})
+    odds=read_json("odds.json",[])
+    radar=build_odds_radar(odds)
+    write_json("odds_radar.json",radar)
+    write_json("last_sync.json",result)
+    # Safe operational diagnostics: never emit API keys, headers, or raw provider payloads.
+    provider_summary = [
+        {"provider": p.get("provider"), "status": p.get("status"),
+         "fixtures": p.get("fixtures"), "http_status": p.get("http_status"),
+         "message": str(p.get("message", ""))[:180] if p.get("status") in ("ERROR", "HTTP_ERROR", "PARTIAL_ERROR", "MISSING_SERVER_SECRET") else None}
+        for p in result.get("providers", []) if isinstance(p, dict)
+    ]
+    print(json.dumps({"event":"wbr_sync_completed","date":target_date,
+        "provider_summary":provider_summary,
+        "fixture_merge":result.get("fixture_merge"),
+        "timestamp_utc":stamp}, ensure_ascii=False, default=str), flush=True)
+    return result
+
+def execute_sync_job(job_id, body):
+    global ACTIVE_SYNC_JOB_ID
+    with SYNC_JOBS_LOCK:
+        SYNC_JOBS[job_id]["status"] = "RUNNING"
+        SYNC_JOBS[job_id]["started_at_utc"] = datetime.now(timezone.utc).isoformat()
+    try:
+        result = perform_sync(body)
+        with SYNC_JOBS_LOCK:
+            SYNC_JOBS[job_id].update({"status":"COMPLETED","result":result,"finished_at_utc":datetime.now(timezone.utc).isoformat()})
+    except Exception as exc:
+        with SYNC_JOBS_LOCK:
+            SYNC_JOBS[job_id].update({"status":"FAILED","result":{"error":"sync_failed","message":str(exc)[:500]},"finished_at_utc":datetime.now(timezone.utc).isoformat()})
+    finally:
+        with SYNC_JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID == job_id:
+                ACTIVE_SYNC_JOB_ID = None
+            completed = [key for key, value in SYNC_JOBS.items() if value.get("status") in ("COMPLETED","FAILED")]
+            for old_id in completed[:-MAX_SYNC_JOBS]:
+                SYNC_JOBS.pop(old_id, None)
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status, payload):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -596,7 +736,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-WBR-Sync-Token")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_OPTIONS(self):
         self.send_response(204)
@@ -609,6 +752,19 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         params = parse_qs(parsed.query)
+
+        job_match = re.fullmatch(r"/api/v1/sync/jobs/([A-Za-z0-9_-]+)", path)
+        if job_match:
+            if not SYNC_TOKEN:
+                return self._send(503, {"error":"sync_disabled"})
+            if self.headers.get("X-WBR-Sync-Token","") != SYNC_TOKEN:
+                return self._send(401, {"error":"unauthorized"})
+            with SYNC_JOBS_LOCK:
+                job = SYNC_JOBS.get(job_match.group(1))
+                snapshot = dict(job) if job else None
+            if snapshot is None:
+                return self._send(404, {"error":"job_not_found","message":"Job is unknown or backend restarted."})
+            return self._send(200, snapshot)
 
         # Read-only pagination over the complete durable arrays. The response
         # contract matches the Frankfurt frontend bridge and never truncates
@@ -726,116 +882,41 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400,{"error":"csv_must_be_utf8"})
         except Exception as e:
             return self._send(400,{"error":"invalid_request","message":str(e)[:200]})
+        if not isinstance(body, dict):
+            return self._send(400, {"error":"invalid_request","message":"JSON body must be an object"})
         target_date = str(body.get("date") or date.today().isoformat())
-        try: date.fromisoformat(target_date)
-        except ValueError: return self._send(400, {"error":"invalid_date"})
-        stamp=datetime.now(timezone.utc).isoformat()
-        result={"date":target_date,"retrieved_at_utc":stamp,"providers":[]}
-        batches=[]
-        if body.get("sportapi", True):
-            if not SPORTAPI_KEY:
-                result["providers"].append({"provider":"SportAPI.ai","status":"MISSING_SERVER_SECRET"})
-            else:
-                try:
-                    payload,headers=fetch_json("https://sportapi.ai/api/fixtures/date/"+target_date,{"X-Api-Key":SPORTAPI_KEY,"Accept":"application/json"})
-                    fixtures=payload.get("data") if isinstance(payload,dict) else payload
-                    if fixtures is None and isinstance(payload,dict): fixtures=payload.get("fixtures",[])
-                    if not isinstance(fixtures,list): fixtures=[]
-                    normalized=[]
-                    for item in fixtures:
-                        if isinstance(item,dict):
-                            row=dict(item); row.setdefault("provider","SportAPI.ai"); row.setdefault("source","SportAPI.ai")
-                            row.setdefault("retrieved_at_utc",stamp); row.setdefault("provider_match_id",row.get("id")); row.setdefault("provider_match_key",str(row.get("id")) if row.get("id") is not None else None)
-                            normalized.append(row)
-                    batches.append({"provider":"SportAPI.ai","matches":normalized})
-                    result["providers"].append({"provider":"SportAPI.ai","status":"OK","fixtures":len(normalized),"rate_limit_remaining":headers.get("X-RateLimit-Remaining")})
-                except urllib.error.HTTPError as e: result["providers"].append({"provider":"SportAPI.ai","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
-                except Exception as e: result["providers"].append({"provider":"SportAPI.ai","status":"ERROR","message":str(e)[:300]})
-        # Open-Matchday is a supplemental historical/daily dataset, never a core live feed.
-        if body.get("open_matchday", True):
-            om_season = str(body.get("open_matchday_season") or os.environ.get("OPEN_MATCHDAY_SEASON", "2627"))
-            try:
-                om_offset = int(body.get("open_matchday_offset", 0))
-                om_limit = int(body.get("open_matchday_limit", 10))
-                om_batches, om_reports = fetch_open_matchday(om_season, om_offset, om_limit)
-                batches.extend(om_batches)
-                result["providers"].extend(om_reports)
-            except (TypeError, ValueError) as exc:
-                result["providers"].append({"provider":"Open-Matchday","status":"INVALID_OPTIONS","message":str(exc)[:160]})
-        if body.get("api_ninjas", True):
-            ninjas_batches, ninjas_report = fetch_api_ninjas_football(target_date)
-            batches.extend(ninjas_batches)
-            result["providers"].append(ninjas_report)
-        if body.get("football_data_org", True):
-            fd_batch, fd_report = fetch_football_data_org(target_date)
-            if fd_batch is not None:
-                batches.append(fd_batch)
-            result["providers"].append(fd_report)
-        if body.get("api_football", True):
-            api_fb_batch, api_fb_report = fetch_api_football_live()
-            if api_fb_batch is not None:
-                batches.append(api_fb_batch)
-            result["providers"].append(api_fb_report)
-        if body.get("espn", True):
-            espn_batches,espn_reports=fetch_espn_day(target_date)
-            batches.extend(espn_batches); result["providers"].extend(espn_reports)
-        if body.get("sportscore", True) or body.get("openligadb", True):
-            legacy_batches, legacy_reports = fetch_legacy_keyless_providers(target_date)
-            if body.get("sportscore", True):
-                batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("SportScore:")])
-                result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("SportScore:")])
-            if body.get("openligadb", True):
-                batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("OpenLigaDB:")])
-                result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("OpenLigaDB:")])
-        if body.get("puntersedge", True):
-            if not PUNTERSEDGE_KEY:
-                result["providers"].append({"provider":"PuntersEdge","status":"MISSING_SERVER_SECRET"})
-            else:
-                try:
-                    payload,headers=fetch_json("https://api.puntersedge.online/v1/sports",{"X-API-Key":PUNTERSEDGE_KEY,"Accept":"application/json"})
-                    if not isinstance(payload,list): raise ValueError("Unexpected sports catalogue response")
-                    write_json("puntersedge_sports.json",{"retrieved_at_utc":stamp,"sports":payload})
-                    result["providers"].append({"provider":"PuntersEdge","status":"OK","sports_count":len(payload),"credits_remaining":headers.get("X-Credits-Remaining"),"credits_used":headers.get("X-Credits-Used"),"note":"Catalogue only; no odds markets requested."})
-                except urllib.error.HTTPError as e: result["providers"].append({"provider":"PuntersEdge","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
-                except Exception as e: result["providers"].append({"provider":"PuntersEdge","status":"ERROR","message":str(e)[:300]})
-        # Apply every successful fixture batch without replacing other providers' rows.
-        if batches:
-            try:
-                applied=persist_fixture_batches(batches,stamp)
-                result["fixture_merge"]={"provider_count":applied["provider_count"],"reports":applied["provider_reports"],"total_source_matches":len(applied["matches"]),"canonical_matches":applied["canonical_schedule"]["count"]}
-            except Exception as e:
-                result["fixture_merge"]={"status":"ERROR","message":str(e)[:300]}
-        if body.get("moviodds", True):
-            if not MOVIODDS_KEY:
-                result["providers"].append({"provider":"MoviOdds","status":"MISSING_SERVER_SECRET"})
-            else:
-                try:
-                    payload,headers=fetch_json("https://moviodds.com/odds?sport=soccer",{"X-API-Key":MOVIODDS_KEY,"Accept":"application/json"})
-                    existing_matches=read_json("matches.json",[]); existing_odds=read_json("odds.json",[])
-                    processed=process_moviodds_payload(payload,existing_matches,existing_odds,retrieved_at_utc=stamp)
-                    write_json("moviodds_raw.json",processed["raw_archive"])
-                    write_json("odds.json",processed["odds"])
-                    write_json("matched_odds.json",processed["matched_odds"])
-                    write_json("moviodds_ingest_report.json",processed["ingest_report"])
-                    result["providers"].append({"provider":"MoviOdds","status":"OK_NORMALIZED","matched_quotes":processed["matched_odds"]["matched_count"],"unmatched_quotes":processed["matched_odds"]["unmatched_count"]})
-                except urllib.error.HTTPError as e: result["providers"].append({"provider":"MoviOdds","status":"HTTP_ERROR","http_status":e.code,"message":e.read(500).decode("utf-8","replace")})
-                except Exception as e: result["providers"].append({"provider":"MoviOdds","status":"ERROR","message":str(e)[:300]})
-        odds=read_json("odds.json",[])
-        radar=build_odds_radar(odds)
-        write_json("odds_radar.json",radar)
-        write_json("last_sync.json",result)
-        # Safe operational diagnostics: never emit API keys, headers, or raw provider payloads.
-        provider_summary = [
-            {"provider": p.get("provider"), "status": p.get("status"),
-             "fixtures": p.get("fixtures"), "http_status": p.get("http_status"),
-             "message": str(p.get("message", ""))[:180] if p.get("status") in ("ERROR", "HTTP_ERROR", "PARTIAL_ERROR", "MISSING_SERVER_SECRET") else None}
-            for p in result.get("providers", []) if isinstance(p, dict)
-        ]
-        print(json.dumps({"event":"wbr_sync_completed","date":target_date,
-            "provider_summary":provider_summary,
-            "fixture_merge":result.get("fixture_merge"),
-            "timestamp_utc":stamp}, ensure_ascii=False, default=str), flush=True)
-        return self._send(200,result)
+        try:
+            date.fromisoformat(target_date)
+        except ValueError:
+            return self._send(400, {"error":"invalid_date"})
+
+        global ACTIVE_SYNC_JOB_ID
+        with SYNC_JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in SYNC_JOBS:
+                active = SYNC_JOBS[ACTIVE_SYNC_JOB_ID]
+                return self._send(202, {
+                    "job_id":ACTIVE_SYNC_JOB_ID,
+                    "status":active["status"],
+                    "status_url":"/api/v1/sync/jobs/" + ACTIVE_SYNC_JOB_ID,
+                    "message":"A WBR sync job is already active; returning its status.",
+                    "deduplicated":True
+                })
+            job_id = uuid.uuid4().hex
+            SYNC_JOBS[job_id] = {
+                "job_id":job_id, "status":"QUEUED",
+                "created_at_utc":datetime.now(timezone.utc).isoformat(),
+                "started_at_utc":None, "finished_at_utc":None, "result":None
+            }
+            ACTIVE_SYNC_JOB_ID = job_id
+
+        worker = threading.Thread(target=execute_sync_job, args=(job_id, body), daemon=True, name="wbr-sync-" + job_id[:8])
+        worker.start()
+        return self._send(202, {
+            "job_id":job_id, "status":"QUEUED",
+            "status_url":"/api/v1/sync/jobs/" + job_id,
+            "message":"WBR sync accepted; provider collection and merge continue in background."
+        })
+
 
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args), flush=True)

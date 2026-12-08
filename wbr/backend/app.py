@@ -28,6 +28,7 @@ from wbr_sources.fixture_csv import normalize_csv
 from wbr_moviodds_pipeline import process_moviodds_payload
 from wbr_odds_radar import build_odds_radar
 from wbr_keyless_intelligence import fetch_sleeper, fetch_opendota, fetch_stadium_weather, fetch_transfermarkt_news
+from wbr_openfootball import fetch_openfootball_day
 
 DATA = Path(os.environ.get("WBR_DATA_DIR", "data"))
 SPORTAPI_KEY = os.environ.get("SPORTAPI_API_KEY", "") or os.environ.get("SPORTAPI_KEY", "")
@@ -44,6 +45,85 @@ def rebuild_canonical(matches):
     from wbr_canonical_schedule import build_canonical_schedule
     return build_canonical_schedule(matches)
 
+def build_asian_derived_statistics(matches):
+    """Derive transparent team form metrics from completed match scores only.
+
+    These are result-derived metrics, not provider-supplied shot/xG/player statistics.
+    Missing scores are ignored, never converted to zero.
+    """
+    import re
+    asian_terms = (
+        "asia", "j1", "j2", "j3", "japan", "jp1", "china", "cn1", "csl",
+        "saudi", "sa1", "indian super", "isl", "thai", "korea", "k-league",
+        "afc", "a-league", "aleague", "qatar", "uae", "emirates",
+    )
+    teams = {}
+    seen = set()
+    for match in matches if isinstance(matches, list) else []:
+        if not isinstance(match, dict):
+            continue
+        competition = str(match.get("competition_name") or match.get("competition_id") or "")
+        provider = str(match.get("provider") or match.get("source") or "")
+        haystack = (competition + " " + str(match.get("competition_id") or "") + " " + provider).casefold()
+        if not any(term in haystack for term in asian_terms):
+            continue
+        home = str(match.get("home_team_original") or match.get("home_team") or "").strip()
+        away = str(match.get("away_team_original") or match.get("away_team") or "").strip()
+        try:
+            hs, aws = match.get("home_score"), match.get("away_score")
+            if hs is None or aws is None:
+                continue
+            hs, aws = int(hs), int(aws)
+            if hs < 0 or aws < 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        kickoff = str(match.get("kickoff_utc") or match.get("date") or "")
+        comp_id = str(match.get("competition_id") or competition)
+        match_key = str(match.get("canonical_match_id") or match.get("provider_match_key") or
+                        (comp_id + "|" + kickoff + "|" + home.casefold() + "|" + away.casefold()))
+        if match_key in seen or not home or not away:
+            continue
+        seen.add(match_key)
+        for team, opponent, gf, ga, venue in (
+            (home, away, hs, aws, "home"), (away, home, aws, hs, "away")
+        ):
+            key = (comp_id, team.casefold())
+            row = teams.setdefault(key, {"competition_id": comp_id, "competition": competition,
+                "team": team, "matches": []})
+            row["matches"].append({"date": kickoff, "opponent": opponent, "venue": venue,
+                "gf": gf, "ga": ga})
+    output = []
+    for row in teams.values():
+        games = sorted(row["matches"], key=lambda x: x["date"])
+        wins = sum(g["gf"] > g["ga"] for g in games)
+        draws = sum(g["gf"] == g["ga"] for g in games)
+        losses = len(games) - wins - draws
+        gf = sum(g["gf"] for g in games)
+        ga = sum(g["ga"] for g in games)
+        last5 = games[-5:]
+        form = "".join("W" if g["gf"] > g["ga"] else "D" if g["gf"] == g["ga"] else "L" for g in last5)
+        output.append({
+            "competition_id": row["competition_id"], "competition": row["competition"],
+            "team": row["team"], "played": len(games), "wins": wins, "draws": draws,
+            "losses": losses, "goals_for": gf, "goals_against": ga,
+            "goal_difference": gf - ga, "points": wins * 3 + draws,
+            "clean_sheets": sum(g["ga"] == 0 for g in games),
+            "btts": sum(g["gf"] > 0 and g["ga"] > 0 for g in games),
+            "over_2_5": sum(g["gf"] + g["ga"] > 2.5 for g in games),
+            "home_played": sum(g["venue"] == "home" for g in games),
+            "away_played": sum(g["venue"] == "away" for g in games),
+            "last5_form": form, "last5_matches": len(last5),
+            "data_basis": "derived_from_completed_results",
+            "detail_stats_available": False,
+        })
+    return {"generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "metric_scope": "Asian competitions detected in stored match records",
+            "records": output,
+            "limitations": ["No shot counts, xG, player statistics, lineups or possession are inferred.",
+                            "Only completed matches with explicit numeric scores are included."]}
+
+
 def persist_fixture_batches(batches, stamp):
     existing = read_json("matches.json", [])
     applied = apply_provider_batches(existing, batches)
@@ -52,6 +132,9 @@ def persist_fixture_batches(batches, stamp):
     write_json("matches.json", matches)
     write_json("canonical_matches.json", canonical.get("matches", []))
     write_json("canonical_schedule_report.json", canonical)
+    # Rebuild Asian team form from the accumulated, score-verified match history.
+    # This supplements missing provider statistics without inventing shot/xG/player data.
+    write_json("asian_derived_statistics.json", build_asian_derived_statistics(matches))
     return applied
 
 
@@ -385,7 +468,17 @@ def fetch_api_ninjas_football(target_date):
     """Fetch date-scoped soccer fixtures from documented API Ninjas league endpoints."""
     if not API_NINJAS_KEY:
         return [], {"provider":"API Ninjas","status":"MISSING_SERVER_SECRET"}
-    leagues = ("bundesliga", "austrianbundesliga", "epl", "laliga", "seriea", "ligue1", "ucl")
+    # Asian competitions are included alongside the existing core leagues.
+    # These are documented API Ninjas competition identifiers; a server-side API
+    # key is still required. Override the list to control request volume/quota.
+    default_leagues = (
+        "bundesliga", "austrianbundesliga", "epl", "laliga", "seriea", "ligue1", "ucl",
+        "j1league", "csl", "saudiproleague", "isl", "aleague", "acl",
+    )
+    configured_leagues = os.environ.get("WBR_API_NINJAS_LEAGUES", "").strip()
+    leagues = tuple(
+        item.strip() for item in configured_leagues.split(",") if item.strip()
+    ) if configured_leagues else default_leagues
     batches, league_reports = [], []
     total = 0
     for league in leagues:
@@ -582,6 +675,16 @@ def provider_status():
             "status": status,
             "enabled": bool(p.get("enabled", False)),
             "notes": p.get("notes")
+        })
+    if not any(item.get("provider") == "OpenFootball" for item in items):
+        items.append({
+            "provider": "OpenFootball",
+            "configured": None,
+            "scope": "football_fixtures_results",
+            "integration_status": "adapter_added_runtime_smoke_test_pending",
+            "status": "CODE_ADDED_KEYLESS_RUNTIME_TEST_PENDING",
+            "enabled": True,
+            "notes": "Public-domain current-season fixture/results JSON; no API key; repository refresh does not guarantee upstream freshness; not a live-score or odds feed. Local kickoff times are converted only when an explicit UTC offset or configured league timezone is available."
         })
     return {"providers":items,"sync_protected":bool(SYNC_TOKEN),"storage":"supabase_wbr_state" if supabase_enabled() else "local_ephemeral_filesystem","note":"Provider registration does not imply a working API adapter."}
 
@@ -787,6 +890,49 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("openligadb", True):
                 batches.extend([b for b in legacy_batches if str(b.get("provider", "")).startswith("OpenLigaDB:")])
                 result["providers"].extend([r for r in legacy_reports if str(r.get("provider", "")).startswith("OpenLigaDB:")])
+        if body.get("openfootball", True):
+            try:
+                season = str(os.environ.get("OPENFOOTBALL_SEASON", "2026-27")).strip()
+                league_codes = [x.strip() for x in os.environ.get(
+                    "OPENFOOTBALL_LEAGUES", "en.1,en.2,de.1,es.1,fr.1,it.1,nl.1,pt.1"
+                ).split(",") if x.strip()]
+                cache_key = target_date + "|" + season + "|" + ",".join(league_codes)
+                cached = read_json("openfootball_cache.json", None)
+                cache_hit = False
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("cache_key") == cache_key
+                    and isinstance(cached.get("batches"), list)
+                    and isinstance(cached.get("reports"), list)
+                ):
+                    try:
+                        cached_at = datetime.fromisoformat(str(cached.get("fetched_at_utc", "")).replace("Z", "+00:00"))
+                        cache_age = (datetime.now(timezone.utc) - cached_at).total_seconds()
+                        cache_hit = 0 <= cache_age < 21600
+                    except (TypeError, ValueError):
+                        cache_hit = False
+                if cache_hit:
+                    openfootball_batches = cached.get("batches", [])
+                    openfootball_reports = [dict(item, cache_hit=True) for item in cached.get("reports", [])]
+                else:
+                    openfootball_batches, openfootball_reports = fetch_openfootball_day(
+                        target_date, season=season, league_codes=league_codes
+                    )
+                    if any(item.get("status") in ("OK", "EMPTY") for item in openfootball_reports):
+                        write_json("openfootball_cache.json", {
+                            "cache_key": cache_key,
+                            "fetched_at_utc": stamp,
+                            "batches": openfootball_batches,
+                            "reports": openfootball_reports,
+                        })
+                batches.extend(openfootball_batches)
+                result["providers"].extend(openfootball_reports)
+            except Exception as exc:
+                result["providers"].append({
+                    "provider": "OpenFootball",
+                    "status": "ERROR",
+                    "message": str(exc)[:220],
+                })
         if body.get("puntersedge", True):
             if not PUNTERSEDGE_KEY:
                 result["providers"].append({"provider":"PuntersEdge","status":"MISSING_SERVER_SECRET"})
